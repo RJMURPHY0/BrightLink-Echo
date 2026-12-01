@@ -32,7 +32,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 import wave
 
 import numpy as np
@@ -45,6 +44,7 @@ import voice_filter as vfm                          # noqa: E402
 from asr_engine import ParakeetTranscriber          # noqa: E402
 from speaker_embed import SpeakerEmbedder           # noqa: E402
 from stream_session import StreamingSession         # noqa: E402
+from wer_bench import StreamRecorder, drive_stream  # noqa: E402
 
 SR = 16000
 
@@ -104,44 +104,20 @@ def scale_to(a: np.ndarray, target_rms: float) -> np.ndarray:
     return a * (target_rms / max(speech_rms(a), 1e-6))
 
 
-class _Recorder:
-    """Plays a clip into a StreamingSession tick by tick (no waiting)."""
-
-    def __init__(self, audio):
-        self.a = audio
-        self.active_sample_rate = SR
-        self.now = 0
-        self.dropped_samples = 0
-        self.is_recording = True
-
-    def get_audio_range(self, start):
-        seg = self.a[start:self.now]
-        return seg if len(seg) else None
-
-    def drop_audio_before(self, abs_):
-        self.dropped_samples = abs_
-
-    def stop(self):
-        self.is_recording = False
-        return self.a[self.dropped_samples:]
-
-
 def session_text(eng, vf, audio, on: bool):
     """(text, stop ms, speaker-model ms) for one dictation through the real
     streaming session, app defaults (auto paragraphs, trim silence)."""
-    rec = _Recorder(audio)
+    rec = StreamRecorder(audio, SR)
     track = vfm.VoiceTrack(vf, threaded=False, log=lambda m: None) if on else None
     sess = StreamingSession(rec, eng, auto_paragraphs=True, trim_silence=True,
                             voice_track=track)
-    step = int(StreamingSession.TICK_INTERVAL * SR)
-    while rec.now < len(audio):
-        rec.now = min(len(audio), rec.now + step)
-        sess._tick()
+
+    def drain():
         while track is not None and track.step():
             pass
-    t = time.perf_counter()
-    text, _tail, _rate = sess.finalize()
-    return text, (time.perf_counter() - t) * 1000, (track.embed_ms if track else 0)
+
+    text, ms = drive_stream(rec, sess, on_tick=drain)
+    return text, ms, (track.embed_ms if track else 0)
 
 
 def main() -> int:
