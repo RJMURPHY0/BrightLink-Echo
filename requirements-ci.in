@@ -1,0 +1,5 @@
+# Inputs for requirements-ci.txt, the hash-locked install the release workflow uses.
+# Regenerate (run from the repo root, whenever constraints.txt or requirements.txt change):
+#   uv pip compile requirements-ci.in -c constraints.txt --generate-hashes --python-platform windows --python-version 3.11 -o requirements-ci.txt
+-r requirements.txt
+pyinstaller

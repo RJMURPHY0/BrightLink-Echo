@@ -1,8 +1,8 @@
 name: Build and publish Windows installer
 
 # Publishes a signed release from EITHER path:
-#   1. Pushing a version tag  (git tag vX.Y.Z && git push origin vX.Y.Z) — always builds.
-#   2. Pushing a commit to main that bumps APP_VERSION — auto-builds when no
+#   1. Pushing a version tag  (git tag vX.Y.Z && git push origin vX.Y.Z): always builds.
+#   2. Pushing a commit to main that bumps APP_VERSION: auto-builds when no
 #      release for that version exists yet. This closes the gap where "push to
 #      main" shipped code the auto-updater never saw (it checks GitHub Releases,
 #      not commits), so the app kept reporting the old version as "up to date".
@@ -23,6 +23,32 @@ name: Build and publish Windows installer
 #   BrightLink-Echo-rollout.json  ROLLOUT_ASSET: how much of the fleet the bridge
 #                                 may migrate (rollout.json in the repo).
 #   FTC-Whisper-rollout.json      LEGACY_ROLLOUT_ASSET: the same, for v1.8.0 to v1.8.4 bridges.
+#
+# JOB CHAIN (security split, docs/decisions/release-updater.md 2026-12-01).
+# Code from PyPI (about 70 packages, plus PyInstaller built from its source
+# package) runs in exactly one job, and that job holds no signing login and no
+# publish right. The jobs that hold either run no pip, uv, PyInstaller or
+# project Python at all: only pinned actions, PowerShell and the Azure signer.
+#
+#   check            read only      decides go/no-go, version, names, signing on/off
+#   build            NO permissions installs the hash-locked dependencies, builds the
+#                                   UNSIGNED exes, draws the installer artwork
+#   sign-binaries    id-token only  signs the exes and the activation script (no repo
+#                                   checkout, no Python)
+#   package          read only      writes the manifest, compiles the installer with
+#                                   the pinned Inno Setup (our own script, stdlib
+#                                   Python only, no third-party package installed)
+#   sign-installer   id-token only  signs the installer, names the six assets, verifies
+#                                   every signature
+#   test             read only      installs the signed installer and self-tests it,
+#                                   VirusTotal (this job runs the third-party code again)
+#   publish          contents write uploads the verified files as the release
+#
+# Jobs hand files over as workflow artifacts. Each artifact carries a SHA256SUMS
+# list that the next job checks before it touches a file, so nothing changes
+# between jobs unseen. The list proves transport, not intent: a compromised
+# build job could still produce a bad exe, which is why its inputs are locked by
+# hash (requirements-ci.txt) and why it can no longer reach the signing login.
 on:
   push:
     branches:
@@ -47,7 +73,9 @@ concurrency:
 
 jobs:
   # Cheap gate (seconds on Linux) so an ordinary main push with no version bump
-  # doesn't spin up the heavy Windows build. Outputs the version + a go/no-go.
+  # doesn't spin up the heavy Windows build. Outputs the version, a go/no-go,
+  # the product and asset names (read from brand.py here, in the one trusted job,
+  # so no later job has to believe the build job about them) and whether to sign.
   check:
     runs-on: ubuntu-latest
     # Reads app.py and asks whether the release exists: read only.
@@ -56,6 +84,17 @@ jobs:
     outputs:
       version: ${{ steps.decide.outputs.VERSION }}
       should_release: ${{ steps.decide.outputs.GO }}
+      sign: ${{ steps.signing.outputs.ENABLED }}
+      product_name: ${{ steps.names.outputs.PRODUCT_NAME }}
+      dist_exe: ${{ steps.names.outputs.DIST_EXE }}
+      dist_dir: ${{ steps.names.outputs.DIST_DIR }}
+      download_asset: ${{ steps.names.outputs.DOWNLOAD_ASSET }}
+      update_asset: ${{ steps.names.outputs.UPDATE_ASSET }}
+      setup_asset: ${{ steps.names.outputs.SETUP_ASSET }}
+      rollout_asset: ${{ steps.names.outputs.ROLLOUT_ASSET }}
+      legacy_setup_asset: ${{ steps.names.outputs.LEGACY_SETUP_ASSET }}
+      legacy_rollout_asset: ${{ steps.names.outputs.LEGACY_ROLLOUT_ASSET }}
+      signer: ${{ steps.names.outputs.SIGNER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,129 +129,20 @@ jobs:
           # Checking the RELEASE (not just the tag) means a previously FAILED
           # build self-heals on the next push instead of being locked out.
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release v$VERSION already published — nothing to do."
+            echo "Release v$VERSION already published, nothing to do."
             echo "GO=false" >> "$GITHUB_OUTPUT"
           else
-            echo "No release for v$VERSION yet — building and publishing."
+            echo "No release for v$VERSION yet: building and publishing."
             echo "GO=true" >> "$GITHUB_OUTPUT"
           fi
 
-  build-windows:
-    needs: check
-    if: ${{ needs.check.outputs.should_release == 'true' }}
-    runs-on: windows-latest
-    # The Azure federated credential trusts this environment, whatever the
-    # trigger. Its deployment rule must allow main AND v* tags, or a tag
-    # re-cut silently loses signing (docs/CODE_SIGNING.md).
-    environment: release
-    # The only job that publishes (contents: write) and signs (id-token: write,
-    # GitHub OIDC login to Azure for signing; no stored secret).
-    permissions:
-      contents: write
-      id-token: write
-    outputs:
-      version: ${{ steps.version.outputs.VERSION }}
-
-    # VT_API_KEY is NOT job-wide: every step and action here would see it. A
-    # step `if` cannot read `secrets`, so "Check for a VirusTotal key" exposes
-    # only whether it exists, and the scan step alone receives the key.
-    env:
-      # Inno Setup, pinned by version AND hash (GitHub's own digest of the
-      # jrsoftware/issrc release asset, read 2026-09-29).
-      INNO_VERSION: "6.7.3"
-      INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
-      INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-
-      # uv installs the heavy wheels (ctranslate2, onnxruntime, numpy…) in
-      # parallel and keeps them in a cross-run cache — dependency install drops
-      # from minutes to seconds on warm builds.
-      - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            requirements.txt
-            constraints.txt
-
-      # -c constraints.txt pins every package (PyInstaller included) to a build
-      # proven in use. Unpinned, v1.6.79 silently took onnxruntime 1.30.0.
-      - name: Install dependencies
-        run: uv pip install --system -r requirements.txt pyinstaller -c constraints.txt
-
-      # The PyPI wheel ships the same prebuilt bootloader every PyInstaller app
-      # uses, malware included, so machine-learning engines (Elastic, SecureAge
-      # on VirusTotal, 2026-10-28) flag our exe on the bootloader's bytes alone.
-      # Compiling the SAME pinned version's bootloader from its sdist here keeps
-      # the C source (and the 6.22.3 launch behaviour constraints.txt depends on)
-      # identical while giving the exe its own bytes. MSVC is on windows-latest.
-      - name: Compile PyInstaller bootloader from source
-        shell: pwsh
-        env:
-          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+      # Names come from brand.py (stdlib only). DIST_EXE, UPDATE_ASSET and
+      # SETUP_ASSET are frozen; PRODUCT_NAME and DOWNLOAD_ASSET follow the product name.
+      - name: Read product and asset names
+        id: names
+        if: ${{ steps.decide.outputs.GO == 'true' }}
         run: |
-          $pin = (Select-String -Path constraints.txt -Pattern '^pyinstaller==').Line
-          if (-not $pin) { throw "pyinstaller pin missing from constraints.txt" }
-          $stock = python -c "import PyInstaller, os; print(os.path.join(os.path.dirname(PyInstaller.__file__), 'bootloader', 'Windows-64bit-intel', 'runw.exe'))"
-          $stockHash = (Get-FileHash $stock -Algorithm SHA256).Hash
-          # The runner's TEMP is the 8.3 path C:\Users\RUNNER~1\..., which waf
-          # mixes with the long form and then cannot find its own sources
-          # (C1083 on zlib\*.c). RUNNER_TEMP (D:\a\_temp) has no short names.
-          $tmp = Join-Path $env:RUNNER_TEMP "bootloader-build"
-          New-Item -ItemType Directory -Force $tmp | Out-Null
-          $env:TEMP = $tmp; $env:TMP = $tmp
-          uv pip install --system --reinstall --no-deps --no-binary pyinstaller --no-cache $pin
-          if ($LASTEXITCODE -ne 0) { throw "bootloader compile failed" }
-          $built = python -c "import PyInstaller, os; print(os.path.join(os.path.dirname(PyInstaller.__file__), 'bootloader', 'Windows-64bit-intel', 'runw.exe'))"
-          $builtHash = (Get-FileHash $built -Algorithm SHA256).Hash
-          Write-Host "stock runw.exe $stockHash"
-          Write-Host "built runw.exe $builtHash"
-          if ($builtHash -eq $stockHash) { Write-Host "::error title=bootloader::runw.exe is still the stock PyPI build"; throw "bootloader was not recompiled" }
-          python -c "import PyInstaller; print('PyInstaller', PyInstaller.__version__)"
-
-      - name: Prepare build-time config (no secrets)
-        shell: pwsh
-        run: Copy-Item "config_default.json" "config.json" -Force
-
-      # Names come from brand.py. DIST_EXE, UPDATE_ASSET and SETUP_ASSET are
-      # frozen; PRODUCT_NAME and DOWNLOAD_ASSET follow the product name.
-      - name: Read version and product names
-        id: version
-        shell: pwsh
-        run: |
-          $v = python -c "import re; print(re.search(r'APP_VERSION = \x22(.+?)\x22', open('app.py').read()).group(1))"
-          echo "VERSION=$v" >> $env:GITHUB_OUTPUT
-          python -c "import brand; print('PRODUCT_NAME=' + brand.PRODUCT_NAME); print('DIST_EXE=' + brand.EXE_BASENAME + '.exe'); print('DIST_DIR=' + brand.EXE_BASENAME); print('DOWNLOAD_ASSET=' + brand.DOWNLOAD_ASSET); print('UPDATE_ASSET=' + brand.UPDATE_ASSET); print('SETUP_ASSET=' + brand.SETUP_UPDATE_ASSET); print('ROLLOUT_ASSET=' + brand.ROLLOUT_ASSET); print('LEGACY_SETUP_ASSET=' + brand.LEGACY_SETUP_UPDATE_ASSET); print('LEGACY_ROLLOUT_ASSET=' + brand.LEGACY_ROLLOUT_ASSET); print('SIGNER=' + brand.SIGNER_SUBJECT)" >> $env:GITHUB_OUTPUT
-
-      # One Analysis, two outputs: dist\<EXE_BASENAME>.exe (onefile bridge) and
-      # dist\<EXE_BASENAME>\ (the installed layout, app-<version>\ inside).
-      - name: Build executable
-        run: pyinstaller --noconfirm --clean "echo.spec"
-
-      - name: Install Inno Setup (pinned)
-        id: inno
-        shell: pwsh
-        run: |
-          $setup = Join-Path $env:RUNNER_TEMP "innosetup-$env:INNO_VERSION.exe"
-          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $setup
-          $got = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $env:INNO_SHA256) { throw "Inno Setup download hash $got does not match the pinned $env:INNO_SHA256" }
-          $dir = Join-Path $env:RUNNER_TEMP "InnoSetup"
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER',"/DIR=`"$dir`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Inno Setup install failed: $($p.ExitCode)" }
-          $iscc = Join-Path $dir "ISCC.exe"
-          if (-not (Test-Path $iscc)) { throw "ISCC.exe missing after install" }
-          echo "ISCC=$iscc" >> $env:GITHUB_OUTPUT
+          python3 -c "import brand; print('PRODUCT_NAME=' + brand.PRODUCT_NAME); print('DIST_EXE=' + brand.EXE_BASENAME + '.exe'); print('DIST_DIR=' + brand.EXE_BASENAME); print('DOWNLOAD_ASSET=' + brand.DOWNLOAD_ASSET); print('UPDATE_ASSET=' + brand.UPDATE_ASSET); print('SETUP_ASSET=' + brand.SETUP_UPDATE_ASSET); print('ROLLOUT_ASSET=' + brand.ROLLOUT_ASSET); print('LEGACY_SETUP_ASSET=' + brand.LEGACY_SETUP_UPDATE_ASSET); print('LEGACY_ROLLOUT_ASSET=' + brand.LEGACY_ROLLOUT_ASSET); print('SIGNER=' + brand.SIGNER_SUBJECT)" | tee -a "$GITHUB_OUTPUT"
 
       # ── Code signing via Azure Artifact Signing ───────────────────────────
       # Configured by five repo variables (docs/CODE_SIGNING.md); none is a
@@ -220,8 +150,10 @@ jobs:
       # build unsigned with a warning, unless REQUIRE_SIGNING is 'true', which
       # is switched on once signing is proven and then refuses unsigned builds.
       # Some but not all set: fail, because that is a mistake, not a choice.
+      # Decided here, in the trusted job, so the build job cannot switch it.
       - name: Decide whether to sign
         id: signing
+        if: ${{ steps.decide.outputs.GO == 'true' }}
         shell: pwsh
         env:
           V_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
@@ -249,8 +181,155 @@ jobs:
           echo "ENABLED=false" >> $env:GITHUB_OUTPUT
           Write-Host "::warning title=Unsigned build::Signing is not configured, so this exe is UNSIGNED. See docs/CODE_SIGNING.md."
 
+  # JOB 1 of the chain. The only job that installs PyPI packages and builds
+  # PyInstaller. It has NO permissions, no environment and no secret, so a
+  # hijacked package finds nothing to sign with and nothing to publish with.
+  # (The checkout asks for read access only because the repository is private;
+  # the token is not kept in .git/config.)
+  build:
+    needs: check
+    if: ${{ needs.check.outputs.should_release == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      # uv installs the heavy wheels (ctranslate2, onnxruntime, numpy...) in
+      # parallel and keeps them in a cross-run cache: dependency install drops
+      # from minutes to seconds on warm builds.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            requirements.txt
+            requirements-ci.txt
+            constraints.txt
+
+      # requirements-ci.txt is the hash lock of requirements.txt + pyinstaller
+      # under constraints.txt (regenerate it with the command in
+      # requirements-ci.in). --require-hashes refuses any file whose SHA-256 is
+      # not listed, so a re-uploaded or swapped package cannot install. -c
+      # constraints.txt stays: it still pins every package (PyInstaller
+      # included) to a build proven in use. Unpinned, v1.6.79 silently took
+      # onnxruntime 1.30.0.
+      - name: Install dependencies
+        run: uv pip install --system --require-hashes -r requirements-ci.txt -c constraints.txt
+
+      # The PyPI wheel ships the same prebuilt bootloader every PyInstaller app
+      # uses, malware included, so machine-learning engines (Elastic, SecureAge
+      # on VirusTotal, 2026-10-28) flag our exe on the bootloader's bytes alone.
+      # Compiling the SAME pinned version's bootloader from its sdist here keeps
+      # the C source (and the 6.22.3 launch behaviour constraints.txt depends on)
+      # identical while giving the exe its own bytes. MSVC is on windows-latest.
+      # The sdist is hash-checked too: requirements-ci.txt lists its SHA-256.
+      - name: Compile PyInstaller bootloader from source
+        shell: pwsh
+        env:
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+        run: |
+          $pin = (Select-String -Path constraints.txt -Pattern '^pyinstaller==').Line
+          if (-not $pin) { throw "pyinstaller pin missing from constraints.txt" }
+          $stock = python -c "import PyInstaller, os; print(os.path.join(os.path.dirname(PyInstaller.__file__), 'bootloader', 'Windows-64bit-intel', 'runw.exe'))"
+          $stockHash = (Get-FileHash $stock -Algorithm SHA256).Hash
+          # The runner's TEMP is the 8.3 path C:\Users\RUNNER~1\..., which waf
+          # mixes with the long form and then cannot find its own sources
+          # (C1083 on zlib\*.c). RUNNER_TEMP (D:\a\_temp) has no short names.
+          $tmp = Join-Path $env:RUNNER_TEMP "bootloader-build"
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          $env:TEMP = $tmp; $env:TMP = $tmp
+          uv pip install --system --require-hashes --reinstall-package pyinstaller --no-deps --no-binary pyinstaller --no-cache -r requirements-ci.txt -c constraints.txt
+          if ($LASTEXITCODE -ne 0) { throw "bootloader compile failed" }
+          $built = python -c "import PyInstaller, os; print(os.path.join(os.path.dirname(PyInstaller.__file__), 'bootloader', 'Windows-64bit-intel', 'runw.exe'))"
+          $builtHash = (Get-FileHash $built -Algorithm SHA256).Hash
+          Write-Host "stock runw.exe $stockHash"
+          Write-Host "built runw.exe $builtHash"
+          if ($builtHash -eq $stockHash) { Write-Host "::error title=bootloader::runw.exe is still the stock PyPI build"; throw "bootloader was not recompiled" }
+          python -c "import PyInstaller; print('PyInstaller', PyInstaller.__version__)"
+
+      - name: Prepare build-time config (no secrets)
+        shell: pwsh
+        run: Copy-Item "config_default.json" "config.json" -Force
+
+      # One Analysis, two outputs: dist\<EXE_BASENAME>.exe (onefile bridge) and
+      # dist\<EXE_BASENAME>\ (the installed layout, app-<version>\ inside).
+      # Both are UNSIGNED here; the signing jobs below sign them.
+      - name: Build executable
+        run: pyinstaller --noconfirm --clean "echo.spec"
+
+      # The installer artwork needs Pillow, so it is drawn here, where Pillow is
+      # installed, and handed on as two plain PNG files. The packaging job
+      # installs no third-party package.
+      - name: Draw the installer artwork
+        run: python tools/build_installer.py --make-artwork "dist/_installer-art"
+
+      - name: Write the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          $lines = Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums } | Sort-Object FullName | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+          }
+          [IO.File]::WriteAllLines($sums, [string[]]$lines)
+          Write-Host "$($lines.Count) files hashed"
+
+      - name: Hand over the unsigned build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-dist
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  # JOB 2. Signs the exes and the activation script. Holds the signing login
+  # (id-token) and NOTHING else: no repository checkout, no Python, no pip.
+  # The Azure federated credential trusts the `release` environment, whatever
+  # the trigger. Its deployment rule must allow main AND v* tags, or a tag
+  # re-cut silently loses signing (docs/CODE_SIGNING.md).
+  sign-binaries:
+    needs: [check, build]
+    if: ${{ needs.check.outputs.should_release == 'true' }}
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - name: Fetch the unsigned build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-dist
+          path: dist
+
+      - name: Check the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          $want = @{}
+          foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
+          $have = @{}
+          foreach ($f in Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums }) {
+            $have[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+          }
+          $bad = @($want.Keys | Where-Object { $have[$_] -ne $want[$_] }) + @($have.Keys | Where-Object { -not $want.ContainsKey($_) })
+          if ($bad.Count -gt 0) { throw "SHA-256 list does not match: $(($bad | Select-Object -First 5) -join ', ')" }
+          Write-Host "$($want.Count) files match the SHA-256 list"
+
       - name: Azure login (GitHub OIDC)
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+        if: ${{ needs.check.outputs.sign == 'true' }}
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -261,11 +340,10 @@ jobs:
 
       # Signs dist\<EXE_BASENAME>.exe (the onefile bridge) in place. The action
       # is NOT recursive, which is why the installed layout's exe and the
-      # installer each get a step of their own below. The action uses the
-      # Azure CLI session from the login step above, so no client secret
-      # exists anywhere.
+      # installer each get a step of their own. The action uses the Azure CLI
+      # session from the login step above, so no client secret exists anywhere.
       - name: Sign executable (Azure Artifact Signing)
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+        if: ${{ needs.check.outputs.sign == 'true' }}
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.SIGNING_ENDPOINT }}
@@ -276,25 +354,25 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-          description: ${{ steps.version.outputs.PRODUCT_NAME }}
+          description: ${{ needs.check.outputs.product_name }}
 
       # dist\<EXE_BASENAME>\<EXE_BASENAME>.exe only: its folder holds nothing else
       # at the top level (the bundled third-party DLLs are in app-<version>\
       # and are deliberately NOT signed with our certificate; see
       # docs/decisions/release-updater.md, 2026-09-29).
       - name: Sign installed-layout executable
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+        if: ${{ needs.check.outputs.sign == 'true' }}
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
-          files-folder: ${{ github.workspace }}\dist\${{ steps.version.outputs.DIST_DIR }}
+          files-folder: ${{ github.workspace }}\dist\${{ needs.check.outputs.dist_dir }}
           files-folder-filter: exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-          description: ${{ steps.version.outputs.PRODUCT_NAME }}
+          description: ${{ needs.check.outputs.product_name }}
 
       # activate.ps1 is the script the installer and every update run through
       # PowerShell. Authenticode-signed with the same certificate, AV engines
@@ -303,30 +381,222 @@ jobs:
       # before, so a signer that refuses .ps1 must not block a release. Before
       # the manifest, which then records the signed bytes.
       - name: Sign activation script
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+        if: ${{ needs.check.outputs.sign == 'true' }}
         continue-on-error: true
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
-          files-folder: ${{ github.workspace }}\dist\${{ steps.version.outputs.DIST_DIR }}\app-${{ steps.version.outputs.VERSION }}
+          files-folder: ${{ github.workspace }}\dist\${{ needs.check.outputs.dist_dir }}\app-${{ needs.check.outputs.version }}
           files-folder-filter: ps1
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-          description: ${{ steps.version.outputs.PRODUCT_NAME }}
+          description: ${{ needs.check.outputs.product_name }}
+
+      - name: Write the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          $lines = Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums } | Sort-Object FullName | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+          }
+          [IO.File]::WriteAllLines($sums, [string[]]$lines)
+          Write-Host "$($lines.Count) files hashed"
+
+      - name: Hand over the signed build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-dist
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  # JOB 3. Writes the manifest and compiles the installer around the SIGNED
+  # exes. No signing login, no write right, and no third-party package: the
+  # only Python it runs is our own stdlib-only tools/make_manifest.py and
+  # tools/build_installer.py (brand, install_layout, data_paths import nothing
+  # but the standard library), and the only program it adds is Inno Setup,
+  # pinned by version AND hash. The signed tree is unpacked outside the
+  # checkout, so nothing in it can shadow a module.
+  package:
+    needs: [check, sign-binaries]
+    if: ${{ needs.check.outputs.should_release == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      # Inno Setup, pinned by version AND hash (GitHub's own digest of the
+      # jrsoftware/issrc release asset, read 2026-09-29).
+      INNO_VERSION: "6.7.3"
+      INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
+      INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Fetch the signed build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-dist
+          path: ${{ runner.temp }}\dist
+
+      - name: Check the SHA-256 list
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          $want = @{}
+          foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
+          $have = @{}
+          foreach ($f in Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums }) {
+            $have[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+          }
+          $bad = @($want.Keys | Where-Object { $have[$_] -ne $want[$_] }) + @($have.Keys | Where-Object { -not $want.ContainsKey($_) })
+          if ($bad.Count -gt 0) { throw "SHA-256 list does not match: $(($bad | Select-Object -First 5) -join ', ')" }
+          Write-Host "$($want.Count) files match the SHA-256 list"
 
       # Signing changed the exe's bytes; the manifest must describe the exe
       # that ships, because activate.ps1 refuses anything else.
       - name: Write the installed-layout manifest
-        run: python tools/make_manifest.py "dist\${{ steps.version.outputs.DIST_DIR }}"
+        shell: pwsh
+        env:
+          DIST_DIR: ${{ needs.check.outputs.dist_dir }}
+        run: |
+          $tree = Join-Path $env:RUNNER_TEMP "dist\$env:DIST_DIR"
+          python tools/make_manifest.py "$tree"
+          if ($LASTEXITCODE -ne 0) { throw "manifest failed" }
+
+      - name: Report the activation script's signature
+        if: ${{ needs.check.outputs.sign == 'true' }}
+        shell: pwsh
+        env:
+          DIST_DIR: ${{ needs.check.outputs.dist_dir }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SIGNER: ${{ needs.check.outputs.signer }}
+        run: |
+          $sig = Get-AuthenticodeSignature (Join-Path $env:RUNNER_TEMP "dist\$env:DIST_DIR\app-$env:VERSION\activate.ps1")
+          Write-Host "activate.ps1  status: $($sig.Status)  signer: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -ne $env:SIGNER) {
+            Write-Host "::warning title=activate.ps1 unsigned::The activation script is not signed ($($sig.Status)). It still works; AV engines just see an unsigned script."
+          }
+
+      - name: Install Inno Setup (pinned)
+        id: inno
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-$env:INNO_VERSION.exe"
+          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $setup
+          $got = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:INNO_SHA256) { throw "Inno Setup download hash $got does not match the pinned $env:INNO_SHA256" }
+          $dir = Join-Path $env:RUNNER_TEMP "InnoSetup"
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER',"/DIR=`"$dir`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup install failed: $($p.ExitCode)" }
+          $iscc = Join-Path $dir "ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe missing after install" }
+          echo "ISCC=$iscc" >> $env:GITHUB_OUTPUT
 
       - name: Build installer
-        run: python tools/build_installer.py --dist "dist\${{ steps.version.outputs.DIST_DIR }}" --out "dist\installer" --iscc "${{ steps.inno.outputs.ISCC }}"
+        shell: pwsh
+        env:
+          DIST_DIR: ${{ needs.check.outputs.dist_dir }}
+          ISCC: ${{ steps.inno.outputs.ISCC }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "dist"
+          $tree = Join-Path $d $env:DIST_DIR
+          $out = Join-Path $d "installer"
+          $art = Join-Path $d "_installer-art"
+          python tools/build_installer.py --dist "$tree" --out "$out" --artwork-dir "$art" --iscc "$env:ISCC"
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+
+      # Only what the next jobs need: the bridge, the installer, the installed
+      # exe (for the signature check and Avast) and rollout.json.
+      - name: Gather the files to sign
+        shell: pwsh
+        env:
+          DIST_DIR: ${{ needs.check.outputs.dist_dir }}
+          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "dist"
+          $p = Join-Path $env:RUNNER_TEMP "packaged"
+          New-Item -ItemType Directory -Force (Join-Path $p "installer"), (Join-Path $p $env:DIST_DIR) | Out-Null
+          Copy-Item (Join-Path $d $env:DIST_EXE) $p
+          Copy-Item (Join-Path $d "$env:DIST_DIR\$env:DIST_EXE") (Join-Path $p $env:DIST_DIR)
+          Copy-Item (Join-Path $d "installer\$env:SETUP_ASSET") (Join-Path $p "installer")
+          Copy-Item "rollout.json" $p
+          $sums = Join-Path $p 'SHA256SUMS'
+          $lines = Get-ChildItem $p -Recurse -File | Sort-Object FullName | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.FullName.Substring($p.Length + 1).Replace('\', '/')
+          }
+          [IO.File]::WriteAllLines($sums, [string[]]$lines)
+          Write-Host "$($lines.Count) files hashed"
+
+      - name: Hand over the packaged files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packaged
+          path: ${{ runner.temp }}\packaged
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  # JOB 4. Signs the installer, names the six assets and checks every
+  # signature. Same shape as job 2: the signing login and nothing else.
+  sign-installer:
+    needs: [check, package]
+    if: ${{ needs.check.outputs.should_release == 'true' }}
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - name: Fetch the packaged files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packaged
+          path: dist
+
+      - name: Check the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          $want = @{}
+          foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
+          $have = @{}
+          foreach ($f in Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums }) {
+            $have[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+          }
+          $bad = @($want.Keys | Where-Object { $have[$_] -ne $want[$_] }) + @($have.Keys | Where-Object { -not $want.ContainsKey($_) })
+          if ($bad.Count -gt 0) { throw "SHA-256 list does not match: $(($bad | Select-Object -First 5) -join ', ')" }
+          Write-Host "$($want.Count) files match the SHA-256 list"
+
+      - name: Azure login (GitHub OIDC)
+        if: ${{ needs.check.outputs.sign == 'true' }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
 
       - name: Sign installer
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+        if: ${{ needs.check.outputs.sign == 'true' }}
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.SIGNING_ENDPOINT }}
@@ -337,7 +607,7 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-          description: ${{ steps.version.outputs.PRODUCT_NAME }}
+          description: ${{ needs.check.outputs.product_name }}
 
       # Six names, one signed build (a copy keeps the embedded signature):
       #   UPDATE_ASSET          the onefile bridge every pre-1.8 updater fetches. Frozen.
@@ -349,22 +619,22 @@ jobs:
       - name: Name the release assets
         shell: pwsh
         env:
-          DIST_EXE: ${{ steps.version.outputs.DIST_EXE }}
-          UPDATE_ASSET: ${{ steps.version.outputs.UPDATE_ASSET }}
-          SETUP_ASSET: ${{ steps.version.outputs.SETUP_ASSET }}
-          DOWNLOAD_ASSET: ${{ steps.version.outputs.DOWNLOAD_ASSET }}
-          ROLLOUT_ASSET: ${{ steps.version.outputs.ROLLOUT_ASSET }}
-          LEGACY_SETUP_ASSET: ${{ steps.version.outputs.LEGACY_SETUP_ASSET }}
-          LEGACY_ROLLOUT_ASSET: ${{ steps.version.outputs.LEGACY_ROLLOUT_ASSET }}
+          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
+          UPDATE_ASSET: ${{ needs.check.outputs.update_asset }}
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+          DOWNLOAD_ASSET: ${{ needs.check.outputs.download_asset }}
+          ROLLOUT_ASSET: ${{ needs.check.outputs.rollout_asset }}
+          LEGACY_SETUP_ASSET: ${{ needs.check.outputs.legacy_setup_asset }}
+          LEGACY_ROLLOUT_ASSET: ${{ needs.check.outputs.legacy_rollout_asset }}
         run: |
           Copy-Item "dist\$env:DIST_EXE" "dist\$env:UPDATE_ASSET" -Force
           Copy-Item "dist\installer\$env:SETUP_ASSET" "dist\$env:SETUP_ASSET" -Force
           Copy-Item "dist\installer\$env:SETUP_ASSET" "dist\$env:LEGACY_SETUP_ASSET" -Force
           Copy-Item "dist\installer\$env:SETUP_ASSET" "dist\$env:DOWNLOAD_ASSET" -Force
-          $r = Get-Content "rollout.json" -Raw | ConvertFrom-Json
+          $r = Get-Content "dist\rollout.json" -Raw | ConvertFrom-Json
           if ($null -eq $r.migrate_percent) { throw "rollout.json has no migrate_percent" }
-          Copy-Item "rollout.json" "dist\$env:ROLLOUT_ASSET" -Force
-          Copy-Item "rollout.json" "dist\$env:LEGACY_ROLLOUT_ASSET" -Force
+          Copy-Item "dist\rollout.json" "dist\$env:ROLLOUT_ASSET" -Force
+          Copy-Item "dist\rollout.json" "dist\$env:LEGACY_ROLLOUT_ASSET" -Force
           foreach ($n in @($env:UPDATE_ASSET, $env:SETUP_ASSET, $env:LEGACY_SETUP_ASSET, $env:DOWNLOAD_ASSET, $env:ROLLOUT_ASSET, $env:LEGACY_ROLLOUT_ASSET)) {
             $f = Get-Item "dist\$n"
             Write-Host "$n  $($f.Length) bytes  $((Get-FileHash $f.FullName).Hash)"
@@ -373,16 +643,16 @@ jobs:
       # Every exe we ship, and the same certificate subject on each: SmartScreen
       # reputation is bound to it.
       - name: Verify signature
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+        if: ${{ needs.check.outputs.sign == 'true' }}
         shell: pwsh
         env:
-          UPDATE_ASSET: ${{ steps.version.outputs.UPDATE_ASSET }}
-          SETUP_ASSET: ${{ steps.version.outputs.SETUP_ASSET }}
-          DOWNLOAD_ASSET: ${{ steps.version.outputs.DOWNLOAD_ASSET }}
-          LEGACY_SETUP_ASSET: ${{ steps.version.outputs.LEGACY_SETUP_ASSET }}
-          DIST_DIR: ${{ steps.version.outputs.DIST_DIR }}
-          DIST_EXE: ${{ steps.version.outputs.DIST_EXE }}
-          SIGNER: ${{ steps.version.outputs.SIGNER }}
+          UPDATE_ASSET: ${{ needs.check.outputs.update_asset }}
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+          DOWNLOAD_ASSET: ${{ needs.check.outputs.download_asset }}
+          LEGACY_SETUP_ASSET: ${{ needs.check.outputs.legacy_setup_asset }}
+          DIST_DIR: ${{ needs.check.outputs.dist_dir }}
+          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
+          SIGNER: ${{ needs.check.outputs.signer }}
         run: |
           foreach ($f in @("dist\$env:UPDATE_ASSET", "dist\$env:SETUP_ASSET", "dist\$env:LEGACY_SETUP_ASSET", "dist\$env:DOWNLOAD_ASSET", "dist\$env:DIST_DIR\$env:DIST_EXE")) {
             $sig = Get-AuthenticodeSignature $f
@@ -391,26 +661,108 @@ jobs:
             if ($sig.SignerCertificate.Subject -ne $env:SIGNER) { throw "Signer on ${f} is '$($sig.SignerCertificate.Subject)', not '$env:SIGNER'" }
           }
 
-      - name: Report the activation script's signature
-        if: ${{ steps.signing.outputs.ENABLED == 'true' }}
+      # Never publish a release an installed copy cannot update from, or that a
+      # pre-1.8 copy cannot reach.
+      - name: Check the release has every asset
         shell: pwsh
         env:
-          DIST_DIR: ${{ steps.version.outputs.DIST_DIR }}
-          VERSION: ${{ steps.version.outputs.VERSION }}
-          SIGNER: ${{ steps.version.outputs.SIGNER }}
+          FILES: "${{ needs.check.outputs.update_asset }}|${{ needs.check.outputs.setup_asset }}|${{ needs.check.outputs.legacy_setup_asset }}|${{ needs.check.outputs.download_asset }}|${{ needs.check.outputs.rollout_asset }}|${{ needs.check.outputs.legacy_rollout_asset }}"
         run: |
-          $sig = Get-AuthenticodeSignature "dist\$env:DIST_DIR\app-$env:VERSION\activate.ps1"
-          Write-Host "activate.ps1  status: $($sig.Status)  signer: $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -ne $env:SIGNER) {
-            Write-Host "::warning title=activate.ps1 unsigned::The activation script is not signed ($($sig.Status)). It still works; AV engines just see an unsigned script."
+          foreach ($n in $env:FILES.Split('|')) {
+            if (-not (Test-Path "dist\$n")) { throw "missing release asset $n" }
           }
 
-      # ── Prove the packaged app works, installed where users install it ────
-      # The runner is a throwaway VM, so this is a real per-user install: the
-      # installer, activate.ps1, --install /S registration, then the INSTALLED
-      # exe's --selftest (real model, real onnxruntime from the bundle, one
-      # transcription). The onefile bridge is self-tested too. A failure here
-      # blocks the release. This is what would have caught v1.6.79.
+      # The installer and rollout.json are now only copies of the named assets.
+      - name: Drop the intermediate copies
+        shell: pwsh
+        run: |
+          Remove-Item "dist\installer" -Recurse -Force
+          Remove-Item "dist\rollout.json" -Force
+
+      - name: Write the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          $lines = Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums } | Sort-Object FullName | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+          }
+          [IO.File]::WriteAllLines($sums, [string[]]$lines)
+          Write-Host "$($lines.Count) files hashed"
+
+      - name: Hand over the signed release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  # JOB 5. Proves the packaged app works, installed where users install it,
+  # from the SIGNED files. It runs third-party code again (the dependencies,
+  # the app itself), so like the build job it holds no signing login and no
+  # write right. The runner is a throwaway VM, so this is a real per-user
+  # install: the installer, activate.ps1, --install /S registration, then the
+  # INSTALLED exe's --selftest (real model, real onnxruntime from the bundle,
+  # one transcription). The onefile bridge is self-tested too. A failure here
+  # blocks the release. This is what would have caught v1.6.79.
+  test:
+    needs: [check, sign-installer]
+    if: ${{ needs.check.outputs.should_release == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            requirements.txt
+            requirements-ci.txt
+            constraints.txt
+
+      - name: Install dependencies
+        run: uv pip install --system --require-hashes -r requirements-ci.txt -c constraints.txt
+
+      - name: Prepare build-time config (no secrets)
+        shell: pwsh
+        run: Copy-Item "config_default.json" "config.json" -Force
+
+      - name: Fetch the signed release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: Check the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          $want = @{}
+          foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
+          $have = @{}
+          foreach ($f in Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums }) {
+            $have[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+          }
+          $bad = @($want.Keys | Where-Object { $have[$_] -ne $want[$_] }) + @($have.Keys | Where-Object { -not $want.ContainsKey($_) })
+          if ($bad.Count -gt 0) { throw "SHA-256 list does not match: $(($bad | Select-Object -First 5) -join ', ')" }
+          Write-Host "$($want.Count) files match the SHA-256 list"
+
       - name: Cache the speech model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -420,9 +772,9 @@ jobs:
       - name: Install and self-test
         shell: pwsh
         env:
-          SETUP_ASSET: ${{ steps.version.outputs.SETUP_ASSET }}
-          DIST_EXE: ${{ steps.version.outputs.DIST_EXE }}
-          VERSION: ${{ steps.version.outputs.VERSION }}
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           python -c "import sys, asr_engine; sys.exit(0 if asr_engine.download_model() else 1)"
           if ($LASTEXITCODE -ne 0) { Write-Host "::error title=selftest: speech model download::asr_engine.download_model() failed on the runner"; throw "speech model download failed" }
@@ -432,7 +784,10 @@ jobs:
       # Uploads what people and updaters run to VirusTotal and prints the
       # analysis URLs, so the AV detection rate is visible on every build
       # BEFORE users see it. Gated on a free VT_API_KEY repo secret; skipped if
-      # absent. Purely informational — never fails the build.
+      # absent. VT_API_KEY is NOT job-wide: every step and action here would see
+      # it. A step `if` cannot read `secrets`, so "Check for a VirusTotal key"
+      # exposes only whether it exists, and the scan steps alone receive the key.
+      # Purely informational: never fails the build.
       - name: Check for a VirusTotal key
         id: vt
         shell: pwsh
@@ -450,9 +805,9 @@ jobs:
         with:
           vt_api_key: ${{ secrets.VT_API_KEY }}
           files: |
-            dist/${{ steps.version.outputs.SETUP_ASSET }}
-            dist/${{ steps.version.outputs.UPDATE_ASSET }}
-            dist/${{ steps.version.outputs.DIST_DIR }}/${{ steps.version.outputs.DIST_EXE }}
+            dist/${{ needs.check.outputs.setup_asset }}
+            dist/${{ needs.check.outputs.update_asset }}
+            dist/${{ needs.check.outputs.dist_dir }}/${{ needs.check.outputs.dist_exe }}
 
       # Reads the verdict the upload only linked to: every flagging engine goes
       # to the job summary and dist/selftest/virustotal.json. Warns on any
@@ -465,10 +820,10 @@ jobs:
         env:
           VT_API_KEY: ${{ secrets.VT_API_KEY }}
           VT_BLOCK_ENGINES: Microsoft
-          SETUP_ASSET: ${{ steps.version.outputs.SETUP_ASSET }}
-          UPDATE_ASSET: ${{ steps.version.outputs.UPDATE_ASSET }}
-          DIST_DIR: ${{ steps.version.outputs.DIST_DIR }}
-          DIST_EXE: ${{ steps.version.outputs.DIST_EXE }}
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+          UPDATE_ASSET: ${{ needs.check.outputs.update_asset }}
+          DIST_DIR: ${{ needs.check.outputs.dist_dir }}
+          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
         run: |
           python tools/vt_report.py --out dist/selftest/virustotal.json `
             "dist/$env:SETUP_ASSET" "dist/$env:UPDATE_ASSET" "dist/$env:DIST_DIR/$env:DIST_EXE"
@@ -478,47 +833,79 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dry-run-v${{ steps.version.outputs.VERSION }}
+          name: dry-run-v${{ needs.check.outputs.version }}
           path: |
-            dist/${{ steps.version.outputs.UPDATE_ASSET }}
-            dist/${{ steps.version.outputs.SETUP_ASSET }}
-            dist/${{ steps.version.outputs.DOWNLOAD_ASSET }}
-            dist/${{ steps.version.outputs.ROLLOUT_ASSET }}
-            dist/${{ steps.version.outputs.LEGACY_SETUP_ASSET }}
-            dist/${{ steps.version.outputs.LEGACY_ROLLOUT_ASSET }}
+            dist/${{ needs.check.outputs.update_asset }}
+            dist/${{ needs.check.outputs.setup_asset }}
+            dist/${{ needs.check.outputs.download_asset }}
+            dist/${{ needs.check.outputs.rollout_asset }}
+            dist/${{ needs.check.outputs.legacy_setup_asset }}
+            dist/${{ needs.check.outputs.legacy_rollout_asset }}
             dist/selftest/
           retention-days: 3
+
+  # JOB 6. The only job that can publish (contents: write). It runs no project
+  # code and no third-party package: it downloads the verified, signed, tested
+  # files, checks the SHA-256 list once more, and hands them to the release
+  # action. No checkout, no signing login.
+  publish:
+    needs: [check, test]
+    if: ${{ needs.check.outputs.should_release == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the signed release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: Check the SHA-256 list
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist).Path
+          $sums = Join-Path $root 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          $want = @{}
+          foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
+          $have = @{}
+          foreach ($f in Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne $sums }) {
+            $have[$f.FullName.Substring($root.Length + 1).Replace('\', '/')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+          }
+          $bad = @($want.Keys | Where-Object { $have[$_] -ne $want[$_] }) + @($have.Keys | Where-Object { -not $want.ContainsKey($_) })
+          if ($bad.Count -gt 0) { throw "SHA-256 list does not match: $(($bad | Select-Object -First 5) -join ', ')" }
+          Write-Host "$($want.Count) files match the SHA-256 list"
 
       # Never publish a release an installed copy cannot update from, or that a
       # pre-1.8 copy cannot reach.
       - name: Check the release has every asset
         shell: pwsh
         env:
-          FILES: "${{ steps.version.outputs.UPDATE_ASSET }}|${{ steps.version.outputs.SETUP_ASSET }}|${{ steps.version.outputs.LEGACY_SETUP_ASSET }}|${{ steps.version.outputs.DOWNLOAD_ASSET }}|${{ steps.version.outputs.ROLLOUT_ASSET }}|${{ steps.version.outputs.LEGACY_ROLLOUT_ASSET }}"
+          FILES: "${{ needs.check.outputs.update_asset }}|${{ needs.check.outputs.setup_asset }}|${{ needs.check.outputs.legacy_setup_asset }}|${{ needs.check.outputs.download_asset }}|${{ needs.check.outputs.rollout_asset }}|${{ needs.check.outputs.legacy_rollout_asset }}"
         run: |
           foreach ($n in $env:FILES.Split('|')) {
             if (-not (Test-Path "dist\$n")) { throw "missing release asset $n" }
           }
 
       - name: Publish versioned release
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
-          tag_name: v${{ steps.version.outputs.VERSION }}
-          name: ${{ steps.version.outputs.PRODUCT_NAME }} v${{ steps.version.outputs.VERSION }}
+          tag_name: v${{ needs.check.outputs.version }}
+          name: ${{ needs.check.outputs.product_name }} v${{ needs.check.outputs.version }}
           body: |
-            **[Download ${{ steps.version.outputs.PRODUCT_NAME }} for Windows](https://github.com/${{ github.repository }}/releases/latest/download/${{ steps.version.outputs.DOWNLOAD_ASSET }})**
+            **[Download ${{ needs.check.outputs.product_name }} for Windows](https://github.com/${{ github.repository }}/releases/latest/download/${{ needs.check.outputs.download_asset }})**
 
             Installed copies update themselves. The other files below are what they download.
           prerelease: false
           make_latest: true
           files: |
-            dist/${{ steps.version.outputs.UPDATE_ASSET }}
-            dist/${{ steps.version.outputs.SETUP_ASSET }}
-            dist/${{ steps.version.outputs.DOWNLOAD_ASSET }}
-            dist/${{ steps.version.outputs.ROLLOUT_ASSET }}
-            dist/${{ steps.version.outputs.LEGACY_SETUP_ASSET }}
-            dist/${{ steps.version.outputs.LEGACY_ROLLOUT_ASSET }}
+            dist/${{ needs.check.outputs.update_asset }}
+            dist/${{ needs.check.outputs.setup_asset }}
+            dist/${{ needs.check.outputs.download_asset }}
+            dist/${{ needs.check.outputs.rollout_asset }}
+            dist/${{ needs.check.outputs.legacy_setup_asset }}
+            dist/${{ needs.check.outputs.legacy_rollout_asset }}
           overwrite_files: true
 
       # The release page shows an asset's label in place of its file name. Every
@@ -526,13 +913,12 @@ jobs:
       # so the update-only files get a plain label and the old product name
       # never shows on the page. The download URLs keep the file names.
       - name: Label the release assets
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v${{ steps.version.outputs.VERSION }}
-          PRODUCT_NAME: ${{ steps.version.outputs.PRODUCT_NAME }}
-          DOWNLOAD_ASSET: ${{ steps.version.outputs.DOWNLOAD_ASSET }}
+          TAG: v${{ needs.check.outputs.version }}
+          PRODUCT_NAME: ${{ needs.check.outputs.product_name }}
+          DOWNLOAD_ASSET: ${{ needs.check.outputs.download_asset }}
         run: |
           $assets = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:TAG" --jq '.assets[] | "\(.id) \(.name)"'
           if ($LASTEXITCODE -ne 0) { throw "could not read the release assets" }
@@ -553,11 +939,10 @@ jobs:
       # The exe the installer lays down is not a release asset, so the Avast
       # job below gets it from this run. One day is enough: that job runs next.
       - name: Keep the installed exe for Avast
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: avast-installed-exe
-          path: dist/${{ steps.version.outputs.DIST_DIR }}/${{ steps.version.outputs.DIST_EXE }}
+          path: dist/${{ needs.check.outputs.dist_dir }}/${{ needs.check.outputs.dist_exe }}
           if-no-files-found: error
           retention-days: 1
 
@@ -567,13 +952,13 @@ jobs:
   # has no environment, so they are empty here; the called job's `release`
   # environment supplies the values (actions/runner#1490).
   avast-whitelist:
-    needs: build-windows
+    needs: [check, publish]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     permissions:
       contents: read
     uses: ./.github/workflows/avast-whitelist.yml
     with:
-      tag: v${{ needs.build-windows.outputs.version }}
+      tag: v${{ needs.check.outputs.version }}
       installed_artifact: avast-installed-exe
     secrets:
       AVAST_SFTP_USER: ${{ secrets.AVAST_SFTP_USER }}

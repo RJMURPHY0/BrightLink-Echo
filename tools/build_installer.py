@@ -11,6 +11,11 @@ product name or version. The wizard artwork is drawn here from assets/brand
 
 Run after the onedir exe is signed and tools/make_manifest.py has rewritten
 the manifest: the installer ships those exact bytes.
+
+The artwork needs Pillow, a third-party package, and the release workflow
+compiles the installer in a job that installs no third-party package at all.
+So the unsigned build job draws the artwork once (--make-artwork DIR) and the
+packaging job reuses it (--artwork-dir DIR): plain PNG files, nothing executed.
 """
 
 import argparse
@@ -117,7 +122,16 @@ def main(argv=None) -> int:
     p.add_argument("--out", default=os.path.join(ROOT, "dist", "installer"))
     p.add_argument("--iscc", default="")
     p.add_argument("--print", action="store_true", help="print the command, build nothing")
+    p.add_argument("--make-artwork", metavar="DIR", default="",
+                   help="draw the wizard artwork into DIR (needs Pillow) and stop")
+    p.add_argument("--artwork-dir", metavar="DIR", default="",
+                   help="use wizard.png and wizard-small.png already drawn in DIR (no Pillow)")
     args = p.parse_args(argv)
+
+    if args.make_artwork:
+        wizard, small = make_artwork(args.make_artwork)
+        print(f"[installer] artwork: {wizard}, {small}")
+        return 0
 
     version = app_version()
     manifest = install_layout.load_manifest(os.path.join(
@@ -126,7 +140,14 @@ def main(argv=None) -> int:
     if problems:
         raise SystemExit(f"{args.dist} does not match its manifest: {problems[:5]}")
 
-    wizard, small = make_artwork(os.path.join(ROOT, "build", "installer"))
+    if args.artwork_dir:
+        wizard = os.path.join(args.artwork_dir, "wizard.png")
+        small = os.path.join(args.artwork_dir, "wizard-small.png")
+        for f in (wizard, small):
+            if not os.path.isfile(f):
+                raise SystemExit(f"artwork missing: {f}")
+    else:
+        wizard, small = make_artwork(os.path.join(ROOT, "build", "installer"))
     cmd = command(args.iscc or "ISCC.exe", defines(args.dist, args.out, wizard, small, version))
     if args.print:
         print(subprocess.list2cmdline(cmd))

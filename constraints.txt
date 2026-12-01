@@ -10,6 +10,9 @@
 # it clean. Proven on both bootloaders with the updater's exact launch chain.
 # To upgrade a dependency: change it here deliberately, then prove the frozen
 # exe with `FTC Whisper.exe --selftest <wav> <report.json>` before releasing.
+# After ANY change here (or in requirements.txt) regenerate the hash lock CI installs from,
+# or the release workflow and tests/test_release_workflow_isolation.py fail:
+#   uv pip compile requirements-ci.in -c constraints.txt --generate-hashes --python-platform windows --python-version 3.11 -o requirements-ci.txt
 altgraph==0.17.5
 annotated-types==0.8.0
 anthropic==1.4.0
