@@ -111,6 +111,25 @@ class SwitchToNextInputTests(unittest.TestCase):
         self.assertEqual(rec.restarts, [WEBCAM, ARRAY])
         self.assertIn(WEBCAM.lower(), rec._demoted_devices)
 
+    def test_no_mic_proven_while_idle_keeps_the_first_pick(self):
+        # Issue 14: a noise-suppressed mic sends exact zeros until someone
+        # speaks. With nothing proven, no working mic may be left dropped and
+        # Auto must not end on the lowest-ranked one.
+        rec = _rec()
+        rec.switch_from_dead_input()
+        self._fake_restart(rec, live=set())
+        rec.switch_to_next_input()
+        self.assertEqual(rec.restarts[-1], WEBCAM)
+        self.assertEqual(rec._demoted_devices, {FOCUSRITE.lower()})
+        self.assertEqual(rec.pick_best_input_name(DEVICES), WEBCAM)
+
+    def test_a_dictation_that_hears_nothing_still_moves_on(self):
+        rec = _rec()
+        rec.switch_from_dead_input()
+        self._fake_restart(rec, live=set())
+        rec.switch_to_next_input()
+        self.assertEqual(rec.switch_from_dead_input(), ARRAY)
+
     def test_abandoned_when_a_dictation_starts(self):
         rec = _rec()
         rec.switch_from_dead_input()

@@ -68,6 +68,23 @@ def _is_missing_column_error(exc, *column_names: str) -> bool:
     return not column_names or any(name.casefold() in text for name in column_names)
 
 
+def _note_heard(row: dict, heard, new_text: str) -> None:
+    """A person corrected this row by hand: keep what Echo first wrote beside
+    the correction (`heard_text`), on this PC only, never uploaded. It is the
+    one true record of a mishearing, for the accuracy bench. Later corrections
+    keep the first original; putting the original back removes the note, and
+    so does a fresh engine result (Retry transcription: `heard` is None),
+    since nobody corrected that text."""
+    if heard is None:
+        row.pop("heard_text", None)
+        return
+    first = row.get("heard_text") or heard
+    if first == new_text:
+        row.pop("heard_text", None)
+    else:
+        row["heard_text"] = first
+
+
 def _local_history_path() -> str:
     folder = data_paths.roaming_dir()
     os.makedirs(folder, exist_ok=True)
@@ -1142,10 +1159,13 @@ class SupabaseLogger:
         self._flush_deletions_soon()
         return True
 
-    def update_transcription(self, item: dict, new_text: str) -> bool:
+    def update_transcription(self, item: dict, new_text: str,
+                             heard: Optional[str] = None) -> bool:
         """Replace one row's text (history "Retry transcription"). created_at
         is deliberately untouched — it is the row's identity and the key of
-        its stored audio clip. Remote update is fire-and-forget."""
+        its stored audio clip. Remote update is fire-and-forget.
+        `heard` is passed only for a correction made by hand (Fix words): the
+        text before it, kept locally beside the correction (_note_heard)."""
         old_text = item.get("transcribed_text") or ""
         created = item.get("created_at") or ""
         row_id = item.get("id")
@@ -1170,6 +1190,7 @@ class SupabaseLogger:
                         same_owner = ((e.get("user_id") == owner) if owner
                                       else not e.get("user_id"))
                         if same_owner and _matches(e):
+                            _note_heard(e, heard, new_text)
                             e["transcribed_text"] = new_text
                             e.pop("refined_text", None)
                     with open(path, "w", encoding="utf-8") as f:
@@ -1182,6 +1203,7 @@ class SupabaseLogger:
             cached = [dict(r) for r in self._history_cache.get(owner, [])]
         for row in cached:
             if _matches(row):
+                _note_heard(row, heard, new_text)
                 row["transcribed_text"] = new_text
                 row.pop("refined_text", None)
         self._publish_history(owner, cached)

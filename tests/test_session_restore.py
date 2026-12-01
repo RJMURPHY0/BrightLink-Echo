@@ -121,10 +121,11 @@ class RestoreDoesNotDeleteGoodSessionsTests(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(
             os.environ.get("TEMP", "."), "ftc_whisper_test_session.bin")
-        # Plain JSON — the legacy on-disk shape, which _restore_once parses via
-        # its non-DPAPI fallback, so the test reaches the network step.
+        # Encrypted for this Windows account, as every real session file is,
+        # so the test reaches the network step.
         with open(self.path, "wb") as f:
-            f.write(b'{"access_token": "at", "refresh_token": "rt"}')
+            f.write(auth._dpapi_encrypt(
+                b'{"access_token": "at", "refresh_token": "rt"}'))
         self.addCleanup(lambda: os.path.exists(self.path) and os.remove(self.path))
 
     def test_network_failure_keeps_the_session_file(self):
@@ -139,6 +140,15 @@ class RestoreDoesNotDeleteGoodSessionsTests(unittest.TestCase):
         self.assertFalse(mgr._restore_once(self.path))
         self.assertFalse(mgr.cleared)
         self.assertIn("RETRY: network/other error", _sandbox_log_lines()[-1])
+
+    def test_plain_json_session_is_refused_without_contacting_the_server(self):
+        # Hardening: a file anyone could have dropped here is not a session.
+        with open(self.path, "wb") as f:
+            f.write(b'{"access_token": "at", "refresh_token": "rt"}')
+        mgr = _StubAuth()
+        self.assertFalse(mgr._restore_once(self.path))
+        self.assertEqual(0, mgr.client_requests)
+        self.assertIsNone(mgr._user)
 
     def test_unreadable_session_file_is_kept_without_contacting_the_server(self):
         with open(self.path, "wb") as f:

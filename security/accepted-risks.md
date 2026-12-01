@@ -12,3 +12,7 @@ Not risks Ryan accepted: findings from the 13 Nov generic Semgrep pass that the 
 - Weak random number, `tools/term_bench.py` (`random.Random(seed)`): a seeded benchmark shuffle in a dev tool, not shipped in the exe and not used for any secret.
 - OS command, `app.py`, `app_install.py`, `installer.py`, `pyi_runtime.py`, `audio_engine.py`, `tools/*`: every `subprocess` call is an argument list without `shell=True`; the PowerShell `-Command` strings embed only Echo's own exe, shortcut and data paths (from `data_paths` and `install_layout`), with single quotes doubled. No dictated text, config value or synced value is placed in one.
 - File path (the 227 + 7 sites in `app.py`, `app_install.py`, `tools/page_change_check.py`, `tools/scroll_check.py`): paths are built from `data_paths`, the install layout or fixed names; none comes from a dictation, a synced snippet or a network reply.
+
+## Audit items left as they are (2026-12-01)
+
+- `error_events` insert allows a row with no `user_id` (`supabase_error_events.sql`). Read on the live project 2026-12-01: the insert rule is for signed-in users only and the two-factor rule applies on top, so an anonymous caller cannot write to it. Left as it is; the table belongs to the Brightlink repository's migrations.

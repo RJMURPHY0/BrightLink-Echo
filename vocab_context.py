@@ -25,6 +25,30 @@ LIST_MARK = ("Names and work words this speaker uses. Spell them exactly as "
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9'&.-]*")
 
 
+# CRM names are typed by other people or scraped, and they go into the AI's
+# system prompt. A name is one short line of name characters: anything else
+# (a line break that starts a new paragraph of "instructions", markup, a
+# sentence) is not a name and is cut down or dropped.
+_NAME_MAX_CHARS = 80
+_NAME_MAX_WORDS = 8
+_NAME_PUNCT = set(" '&.,-/()+#@_")
+# Typed on a phone or scraped, a name carries curly quotes and long dashes.
+# They are the plain ones here: dropping them would list "O Brien" for
+# "O'Brien" and the live AI check would then type the broken spelling.
+_NAME_SAME = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'",
+                            "\u2013": "-", "\u2014": "-", "\u2011": "-",
+                            "\u00a0": " "})
+
+
+def _as_name(term) -> str:
+    t = "".join(c if (c.isalnum() or c in _NAME_PUNCT) else " "
+                for c in str(term or "").translate(_NAME_SAME))
+    t = " ".join(t.split())
+    if len(t) > _NAME_MAX_CHARS or len(t.split()) > _NAME_MAX_WORDS:
+        return ""
+    return t
+
+
 def _prefixes(text: str) -> set:
     return {w.lower()[:3] for w in _WORD.findall(text or "") if len(w) >= 3}
 
@@ -55,7 +79,7 @@ def block(text: str, user_terms=(), crm_names=(), job_terms=(),
     picked, seen = [], set()
 
     def add(term):
-        t = (term or "").strip()
+        t = _as_name(term)
         if t and t.lower() not in seen:
             seen.add(t.lower())
             picked.append(t)

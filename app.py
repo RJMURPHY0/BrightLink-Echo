@@ -841,6 +841,10 @@ class WhisperFlowApp:
                 self._start_keep_warm()
                 if getattr(self.config, "voice_isolation", False):
                     self._start_voice_isolation()
+                else:
+                    # Off means no voiceprint on disk: finishes a delete that
+                    # a locked file stopped last time.
+                    self._stop_voice_isolation()
         except Exception as e:
             print(f"[App] Parakeet init failed ({e}), using Whisper pipeline.")
         finally:
@@ -1333,13 +1337,13 @@ class WhisperFlowApp:
             self._voice_isolation = None
         else:
             # Never started this run: still honour "off deletes the voiceprint".
-            from voice_filter import PROFILE_FILE
-            try:
-                os.remove(os.path.join(data_paths.local_dir(), PROFILE_FILE))
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                print(f"[VoiceIsolation] could not delete voiceprint: {e}")
+            from voice_filter import PROFILE_FILE, forget_file
+            err = forget_file(os.path.join(data_paths.local_dir(), PROFILE_FILE))
+            if err:
+                print(f"[VoiceIsolation] {err}")
+                if self._telemetry_budget("voice_isolation_failed"):
+                    self._log_error_event("voice_isolation_failed",
+                                          {"reason": err[:200]})
 
     def _new_voice_track(self, live: bool):
         """This dictation's voice tracker, or None: feature off, not enough
@@ -2760,6 +2764,9 @@ class WhisperFlowApp:
                 self._live_focus_lost = False
                 from stream_session import StreamingSession
                 spec = self._new_spec_fixer(live)
+                self.parakeet.set_boost_terms(
+                    self._own_hotwords().split(",")
+                    if getattr(self.config, "name_boost", False) else ())
                 session = StreamingSession(
                     self.recorder,
                     self.parakeet,

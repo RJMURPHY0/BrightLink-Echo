@@ -401,24 +401,23 @@ class AuthManager:
             with open(path, "rb") as f:
                 raw = f.read()
 
-            # Support both new (DPAPI-encrypted) and legacy (plain JSON) files
+            # Only a file this Windows account encrypted is a session. A
+            # plain-JSON file is never accepted: anything able to drop a file
+            # here could otherwise sign Echo into an account of its choosing.
+            # (Every session since the first release has been encrypted.)
             try:
                 data = json.loads(_dpapi_decrypt(raw).decode())
             except Exception:
-                # Fall back to plain JSON for sessions saved before the upgrade
-                try:
-                    data = json.loads(raw.decode())
-                except Exception:
-                    # Neither decrypts nor parses — corrupt file or a
-                    # transient DPAPI/profile hiccup. Do NOT let this fall
-                    # into the auth-keyword heuristic below (the decode
-                    # error text contains "invalid", which used to delete
-                    # the session and silently sign the user out).
-                    print("[Auth] Session file unreadable (decrypt/parse "
-                          "failed), keeping it; will retry next launch.")
-                    _restore_log("FAIL: session file unreadable "
-                                 "(decrypt/parse), kept")
-                    return False
+                # Does not decrypt: a corrupt file or a transient
+                # DPAPI/profile hiccup. Do NOT let this fall into the
+                # auth-keyword heuristic below (the decode error text
+                # contains "invalid", which used to delete the session and
+                # silently sign the user out).
+                print("[Auth] Session file unreadable (decrypt/parse "
+                      "failed), keeping it; will retry next launch.")
+                _restore_log("FAIL: session file unreadable "
+                             "(decrypt/parse), kept")
+                return False
 
             client = self._get_client()
             at = data.get("access_token") or ""
