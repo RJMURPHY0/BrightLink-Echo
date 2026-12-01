@@ -10405,9 +10405,8 @@ class AppWindow:
                  font=("Segoe UI", 9), anchor="w").pack(anchor="w")
         _height_desc = tk.Label(
             _height_col,
-            text="How high the popup appears. Low keeps it near the taskbar and "
-                 "clear of chatbot input boxes; High lifts it above the chat "
-                 "window. Fine-tune with the ▴▾ arrows on the recording pill.",
+            text="How high the popup appears. Or drag the recording pill to "
+                 "any edge or corner.",
             fg=C["subtext"], bg=C["surface"], font=("Segoe UI", 8),
             anchor="w", justify="left", wraplength=260)
         _height_desc.pack(fill="x")
@@ -10432,9 +10431,6 @@ class AppWindow:
                     "popup_height", _HEIGHT_FROM_LABEL.get(_height_var.get(), "low"))
         _height_var.trace_add("write", _on_height_change)
 
-        _toggle_card("show_pill_arrows", "Position Arrows on the Pill",
-                     "Shows arrows on the pill for moving it.",
-                     True, icon="wand")
         _toggle_card("badge_dismiss_on_key", "Dismiss the Badge on Any Key",
                      "The badge clears as soon as you press a key.",
                      True, icon="keyboard")

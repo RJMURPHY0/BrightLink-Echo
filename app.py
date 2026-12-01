@@ -459,7 +459,6 @@ class WhisperFlowApp:
         self.popup.set_popup_height(getattr(self.config, "popup_height", "low"))
         self.popup.set_popup_offset(getattr(self.config, "popup_offset", 8))
         self.popup.set_popup_align(getattr(self.config, "popup_align", "centre"))
-        self.popup.set_pill_arrows(getattr(self.config, "show_pill_arrows", True))
         self.popup.set_badge_dismiss_on_key(
             getattr(self.config, "badge_dismiss_on_key", True))
         self.popup.set_capture_hidden(
@@ -2471,8 +2470,6 @@ class WhisperFlowApp:
             self.popup.set_popup_offset(value)
         elif key == "popup_align":
             self.popup.set_popup_align(value)
-        elif key == "show_pill_arrows":
-            self.popup.set_pill_arrows(value)
         elif key == "badge_dismiss_on_key":
             self.popup.set_badge_dismiss_on_key(value)
         elif key == "hide_popup_in_screenshots":
