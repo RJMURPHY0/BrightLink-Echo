@@ -104,6 +104,71 @@ class ScrubEventTests(unittest.TestCase):
                           "transcription_created_at", "detail"}, set(row))
 
 
+class ProfileFolderTests(unittest.TestCase):
+    """A Windows user name never leaves in a path, however it is written."""
+
+    SECRETS = ("jane.doe", "Jane", "Smith")
+
+    def _paths(self, name):
+        tail = ("AppData", "Roaming", "x.json")
+        return (
+            "\\".join(("C:", "Users", name) + tail),      # C:\Users\name
+            "\\\\".join(("C:", "Users", name) + tail),    # C:\\Users\\name
+            "/".join(("C:", "Users", name) + tail),       # C:/Users/name
+            "\\".join(("c:", "USERS", name)),             # no tail, odd case
+        )
+
+    def test_every_spelling_is_masked(self):
+        for name in ("jane.doe", "Jane Smith"):
+            for path in self._paths(name):
+                msg = f"[Errno 13] Permission denied: '{path}'"
+                for out in (ts.scrub_log_text(msg),
+                            ts.scrub_detail({"exception": msg})["exception"]):
+                    for secret in self.SECRETS:
+                        self.assertNotIn(secret, out, path)
+                    self.assertIn("<user>", out)
+                    self.assertTrue(out.startswith("[Errno 13] Permission"))
+                    self.assertTrue(out.endswith("'"), out)
+
+    def test_the_rest_of_the_path_is_kept(self):
+        out = ts.scrub_log_text(r"Saved C:\Users\Jane Smith\AppData\x.json ok")
+        self.assertEqual(r"Saved C:\Users\<user>\AppData\x.json ok", out)
+
+    def test_nested_values_are_scrubbed(self):
+        path = self._paths("Jane Smith")[1]
+        detail = {
+            "attempts": [{"error": f"open failed: {path}", "tries": 3},
+                         f"then {path}"],
+            "context": {"inner": {"who": "jane.doe@example.com", "ok": True},
+                        "pair": (path, 7)},
+            "privacy": {"device": "Allow"},
+            "peak": 0.01, "none": None,
+        }
+        out = ts.scrub_detail(detail)
+        flat = repr(out)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, flat)
+        self.assertEqual(3, out["attempts"][0]["tries"])
+        self.assertEqual({"error", "tries"}, set(out["attempts"][0]))
+        self.assertEqual("<email>", out["context"]["inner"]["who"])
+        self.assertIs(True, out["context"]["inner"]["ok"])
+        self.assertEqual(7, out["context"]["pair"][1])
+        self.assertIsInstance(out["context"]["pair"], tuple)
+        self.assertEqual({"device": "Allow"}, out["privacy"])
+        self.assertEqual(0.01, out["peak"])
+        self.assertIsNone(out["none"])
+        # The caller's own dict is untouched.
+        self.assertIn("Jane Smith", detail["attempts"][1])
+
+    def test_ordinary_text_and_other_paths_are_unchanged(self):
+        for text in ("The users were happy with it.",
+                     r"Loaded C:\Program Files\App\model.onnx in 2 s",
+                     "D:/data/users.csv has 3 rows",
+                     "No such file: 'report.txt'"):
+            self.assertEqual(text, ts.scrub_log_text(text))
+            self.assertEqual(text, ts.scrub_detail({"m": text})["m"])
+
+
 class SendDiagnosticsSwitchTests(unittest.TestCase):
     def _logger(self):
         import supabase_client
@@ -145,6 +210,47 @@ class SendDiagnosticsSwitchTests(unittest.TestCase):
             # True = handled (dropped on purpose), so crash_watch does not retry.
             self.assertTrue(lg.insert_error_event_now("app_crashed", {"cause": "x"}))
         self.assertEqual([], sent)
+
+    def test_update_reports_obey_the_switch(self):
+        lg, sent = self._logger()
+        with mock.patch("threading.Thread") as T, mock.patch("builtins.print"):
+            T.side_effect = lambda target=None, **kw: mock.Mock(start=target)
+            lg.set_diagnostics_enabled(False)
+            lg.log_update_event("download_fail", "1.0.0", "1.0.1", ok=False,
+                                detail="disk full")
+            self.assertEqual(0, T.call_count)
+        self.assertEqual([], sent)
+
+    def test_update_report_switched_off_before_it_is_sent(self):
+        lg, sent = self._logger()
+        queued = []
+        with mock.patch("threading.Thread") as T, mock.patch("builtins.print"):
+            T.side_effect = lambda target=None, **kw: mock.Mock(
+                start=lambda: queued.append(target))
+            lg.log_update_event("download_ok", "1.0.0", "1.0.1", ok=True)
+            lg.set_diagnostics_enabled(False)
+            queued[0]()
+        self.assertEqual([], sent)
+
+    def test_update_report_detail_is_scrubbed(self):
+        lg, sent = self._logger()
+        path = "\\".join(("C:", "Users", "jane", "AppData", "Local", "x.exe"))
+        with mock.patch("threading.Thread") as T, mock.patch("builtins.print"):
+            T.side_effect = lambda target=None, **kw: mock.Mock(start=target)
+            lg.log_update_event(
+                "download_fail", "1.0.0", "1.0.1", ok=False,
+                detail=f"[WinError 5] Access is denied: '{path}' "
+                       "(jane@example.com)")
+            lg.log_update_event("announced", "1.0.0", "1.0.1")
+        self.assertEqual(2, len(sent))
+        row = sent[0]
+        self.assertNotIn("jane", row["detail"])
+        self.assertIn("<user>", row["detail"])
+        self.assertIn("AppData", row["detail"])
+        self.assertEqual("download_fail", row["stage"])
+        self.assertIs(False, row["ok"])
+        self.assertEqual(lg._user_id, row["user_id"])
+        self.assertEqual("", sent[1]["detail"])
 
     def test_on_by_default_and_setting_defaults_on(self):
         import config

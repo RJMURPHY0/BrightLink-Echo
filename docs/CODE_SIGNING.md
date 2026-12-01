@@ -153,7 +153,7 @@ Also worth doing first:
     2. When it finishes, **Verify signature** should be green with signer `BRIGHTLINK (OS) LTD`, and the signed exe is attached to the run as an artifact.
 14. **Lock it on:** add a repo variable `REQUIRE_SIGNING` = `true`. From then on, a build that cannot sign fails instead of publishing unsigned.
 
-The `release` environment is created automatically on the first run. If you ever restrict its deployment branches, allow both `main` and tags matching `v*`, or tag re-cuts lose signing.
+The `release` environment is created automatically on the first run. Its deployment rule allows `main` and `release/*` branches only (2026-12-01). Never add tags: anyone holding a write credential can point a `v*` tag at any commit, and the signing login would then sign code that never passed through `main`. Releases are built from `main`; `release/*` is for dry runs and is itself limited to Ryan by a branch rule.
 
 ---
 
@@ -167,7 +167,7 @@ The `release` environment is created automatically on the first run. If you ever
   Each is copied to its release assets (a copy keeps the signature). Every shipped exe is then verified `Valid` with exactly `brand.SIGNER_SUBJECT`. The bundled third-party DLLs are deliberately not re-signed (`docs/decisions/release-updater.md`, 2026-09-29).
 - **None set:** the build is unsigned and the run shows an "Unsigned build" warning. With `REQUIRE_SIGNING=true` it fails instead.
 - **Some set:** the build fails and names the missing variables.
-- **Run workflow** is a dry run unless **publish** is ticked, so testing signing never touches the live release. To re-cut a failed version, push a tag or tick **publish**.
+- **Run workflow** is a dry run unless **publish** is ticked, so testing signing never touches the live release. To re-cut a failed version, Run workflow on `main` with **publish** ticked (a tag starts nothing).
 
 ## Release assets
 

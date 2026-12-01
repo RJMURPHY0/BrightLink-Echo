@@ -46,12 +46,14 @@ create policy "clients insert own error events"
     to authenticated
     with check (auth.uid() = user_id or user_id is null);
 
--- Only the super-admin account may read (in-app admin error log / dashboard).
+-- Only a super admin may read (in-app admin error log / dashboard). The live
+-- project decides that with the CRM's own is_super_admin() check, never an
+-- email address read from the sign-in token.
 drop policy if exists "super admin reads error events" on public.error_events;
 create policy "super admin reads error events"
     on public.error_events for select
     to authenticated
-    using ((auth.jwt() ->> 'email') = 'ryan.murphy@ftc-ss.com');
+    using ((select public.is_super_admin()));
 
 -- Rollup: failures per day per type per version — is reliability improving
 -- release over release? security_invoker keeps RLS in force through the view.

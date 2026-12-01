@@ -60,25 +60,11 @@ create policy "echo_sync_audio select own" on storage.objects
     and (storage.foldername(name))[1] = (select auth.uid())::text
   );
 
-drop policy if exists "echo_sync_audio insert own" on storage.objects;
-create policy "echo_sync_audio insert own" on storage.objects
-  for insert to authenticated
-  with check (
-    bucket_id = 'echo-sync-audio'
-    and (storage.foldername(name))[1] = (select auth.uid())::text
-  );
-
-drop policy if exists "echo_sync_audio update own" on storage.objects;
-create policy "echo_sync_audio update own" on storage.objects
-  for update to authenticated
-  using (
-    bucket_id = 'echo-sync-audio'
-    and (storage.foldername(name))[1] = (select auth.uid())::text
-  )
-  with check (
-    bucket_id = 'echo-sync-audio'
-    and (storage.foldername(name))[1] = (select auth.uid())::text
-  );
+-- The insert and update rules for this bucket are created by
+-- history_deletions.sql, where they also refuse a recording the person has
+-- deleted. They used to be created here without that check, so running this
+-- file again would have let an out-of-date PC upload deleted recordings back.
+-- Run history_deletions.sql after this file.
 
 drop policy if exists "echo_sync_audio delete own" on storage.objects;
 create policy "echo_sync_audio delete own" on storage.objects

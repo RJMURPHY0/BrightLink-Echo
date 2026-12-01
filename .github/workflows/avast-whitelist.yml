@@ -16,8 +16,8 @@ name: Send a release to Avast for whitelisting
 # the host key, so they are not secrets: a secret "22" would mask every 22 in
 # the logs. The login (username, password) lives ONLY as secrets of the
 # `release` environment, whose branch
-# policy admits main, release/* and v* tags: a branch an agent pushes can
-# never read it. A called workflow sees an environment secret only when the
+# policy admits main and release/* only (never tags): a branch or tag an
+# agent pushes can never read it. A called workflow sees an environment secret only when the
 # caller names it (actions/runner#1490), so build-release.yml forwards the
 # two names; the value itself comes from this job's environment.
 # This job checks out nothing and runs no project code: it downloads the

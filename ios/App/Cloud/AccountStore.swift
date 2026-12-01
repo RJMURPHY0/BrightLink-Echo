@@ -86,7 +86,24 @@ final class AccountStore: ObservableObject {
     var displayName: String? { senderName ?? session?.user.fullName }
     var isSignedIn: Bool { status == .signedIn }
 
+    /// A Keychain item outlives deleting the app, so a reinstall (or a phone
+    /// passed on without a reset) would silently sign in whoever used Echo
+    /// here before. App settings do not survive a delete, so "never launched
+    /// and never set up" marks a fresh install: its saved session is forgotten
+    /// once. An update of a set-up copy keeps its session.
+    static func shouldForgetSavedSession(launchedBefore: Bool, hasOnboarded: Bool) -> Bool {
+        !launchedBefore && !hasOnboarded
+    }
+
+    private static let launchedKey = "accountStoreLaunchedBefore"
+
     private init() {
+        let defaults = UserDefaults.standard
+        if Self.shouldForgetSavedSession(launchedBefore: defaults.bool(forKey: Self.launchedKey),
+                                         hasOnboarded: SharedSettings.shared.hasOnboarded) {
+            Keychain.delete(account: keychainAccount)
+        }
+        defaults.set(true, forKey: Self.launchedKey)
         if let data = Keychain.load(account: keychainAccount),
            let saved = try? JSONDecoder().decode(AuthSession.self, from: data) {
             session = saved

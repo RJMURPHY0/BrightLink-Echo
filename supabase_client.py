@@ -443,21 +443,28 @@ class SupabaseLogger:
         stage ∈ {"download_start","download_ok","download_fail","swap_started",
                  "manual_fallback_browser","announced"}.
         """
-        if not self._enabled:
+        # An update report is a diagnostics report: the Send Diagnostics
+        # switch stops it, and its free text is scrubbed like error text
+        # (a failed download names a path under the Windows user folder).
+        if not self._enabled or not self._diagnostics_enabled:
             return
+        owner = self._user_id
         payload = {
             "stage": stage,
             "from_version": from_version,
             "to_version": to_version,
             "ok": ok,
-            "detail": (detail or "")[:500],
+            "detail": telemetry_scrub.scrub_log_text(str(detail or ""))[:500],
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
-        if self._user_id and self._user_id != "local":
-            payload["user_id"] = self._user_id
+        if owner and owner != "local":
+            payload["user_id"] = owner
 
         def _insert():
             try:
+                if not self._diagnostics_enabled or self._user_id != owner:
+                    print("[Supabase] update_event discarded: diagnostics or account changed.")
+                    return
                 # returning=minimal: the default reads the row back, which
                 # needs SELECT, and clients only have INSERT on update_events
                 # (every report was refused with 401/403 until v1.8.10).
@@ -1972,6 +1979,15 @@ class SupabaseLogger:
                 self._write_queue.task_done()
 
     def _insert(self, payload: dict) -> None:
+        # Checked again at send time. A dictation row is queued while Cloud
+        # Sync is on, but it can wait here behind a slow insert while the
+        # switch goes off or the account changes: it must not be uploaded
+        # then, least of all through the next account's client.
+        if (not self._sync_enabled
+                or payload.get("user_id") != self._history_owner()):
+            print("[Supabase] Queued history row dropped: Cloud Sync is off "
+                  "or the account changed.")
+            return
         has_app_fields = "app_name" in payload or "app_exe" in payload
         with self._history_lock:
             app_columns_supported = self._app_columns_supported

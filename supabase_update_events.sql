@@ -34,8 +34,13 @@ create policy "clients insert own update events"
 
 -- Handy monitoring views ----------------------------------------------------
 
+-- security_invoker keeps row level security in force through both views.
+-- Without it a view runs as its owner, skips the rules above, and would show
+-- every account's update history to any signed-in user.
+
 -- Latest known outcome per device+target (did this device reach the new build?)
-create or replace view public.update_outcomes as
+create or replace view public.update_outcomes
+with (security_invoker = true) as
 select
     user_id,
     to_version,
@@ -48,7 +53,8 @@ from public.update_events
 group by user_id, to_version;
 
 -- Rollup: per target version, how many devices succeeded vs. fell back.
-create or replace view public.update_rollup as
+create or replace view public.update_rollup
+with (security_invoker = true) as
 select
     to_version,
     count(*)                                        filter (where swap_started)          as swaps_started,

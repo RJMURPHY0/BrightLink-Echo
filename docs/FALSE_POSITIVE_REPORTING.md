@@ -60,7 +60,7 @@ that matter most for reach:
   the server's `data` folder (Avast's guide, support.avast.com/en-ww/article/160,
   Whitelisting tab). The login lives only as `AVAST_SFTP_USER` and
   `AVAST_SFTP_PASSWORD` secrets on the `release` environment (server and port are
-  Avast's public values, fixed in the workflow) (main, release/*, v* tags; never a repo-wide
+  Avast's public values, fixed in the workflow) (main and release/* only; never a repo-wide
   secret, never in the signing job); the server's host key is pinned in the
   workflow. A missing login or failed upload never blocks a release: it shows as an
   annotation and a job-summary line. To send an older release: Actions, "Send a

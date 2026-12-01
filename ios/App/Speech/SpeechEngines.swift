@@ -105,6 +105,16 @@ struct AppleSpeechEngine: SpeechEngine {
         return try await collector.value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The only request the legacy recogniser is ever given: on-device is
+    /// required, never preferred, so the audio cannot be sent anywhere.
+    static func onDeviceRequest(url: URL) -> SFSpeechURLRecognitionRequest {
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        request.shouldReportPartialResults = false
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = true
+        return request
+    }
+
     private static func legacyRecognize(url: URL, locale: Locale) async throws -> String {
         let status = await withCheckedContinuation { (cont: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
             SFSpeechRecognizer.requestAuthorization { cont.resume(returning: $0) }
@@ -113,12 +123,13 @@ struct AppleSpeechEngine: SpeechEngine {
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
             throw SpeechError.unsupportedLanguage(locale.identifier)
         }
-        let request = SFSpeechURLRecognitionRequest(url: url)
-        request.shouldReportPartialResults = false
-        request.addsPunctuation = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
+        // Without on-device support this recogniser sends the audio to Apple's
+        // servers. Echo promises the audio never leaves the phone, so it says
+        // the language is unavailable instead of uploading.
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw SpeechError.unsupportedLanguage(locale.identifier)
         }
+        let request = onDeviceRequest(url: url)
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
             var finished = false
             recognizer.recognitionTask(with: request) { result, error in

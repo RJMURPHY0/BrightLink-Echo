@@ -1,15 +1,21 @@
 name: Build and publish Windows installer
 
-# Publishes a signed release from EITHER path:
-#   1. Pushing a version tag  (git tag vX.Y.Z && git push origin vX.Y.Z): always builds.
-#   2. Pushing a commit to main that bumps APP_VERSION: auto-builds when no
+# Publishes a signed release from main ONLY:
+#   1. Pushing a commit to main that bumps APP_VERSION: auto-builds when no
 #      release for that version exists yet. This closes the gap where "push to
 #      main" shipped code the auto-updater never saw (it checks GitHub Releases,
 #      not commits), so the app kept reporting the old version as "up to date".
+#   2. Run workflow on main with "publish" ticked: re-cuts a failed version.
 # A manual run (Run workflow) is a DRY RUN unless "publish" is ticked: it
 # builds, signs, installs and self-tests, then keeps the release files as a
 # 3-day workflow artifact. That is how a release gets tested without touching
 # the live one.
+#
+# A version TAG no longer starts anything (security audit 2026-12-01). A tag can
+# point at any commit on any branch, and nothing limits who pushes one, so a tag
+# was a way to get code that never passed through main (and its "only Ryan
+# pushes" rule) signed and published to every installed copy. The publish job
+# still creates the vX.Y.Z tag itself, on the main commit it built.
 #
 # Every release (v1.8.5 on) carries six files from ONE build:
 #   FTC-Whisper.exe               UPDATE_ASSET: the onefile "bridge". Every pre-1.8
@@ -53,8 +59,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       publish:
@@ -66,9 +70,11 @@ on:
 permissions: {}
 
 # Two releases building at once could publish out of order, and the updater
-# compares tags strictly. One at a time, never cancelled half-way.
+# compares tags strictly. One at a time, never cancelled half-way. Dry runs
+# queue in a group of their own: GitHub keeps only ONE waiting run per group,
+# so a queued dry run used to knock out a release that was waiting its turn.
 concurrency:
-  group: build-release
+  group: build-release-${{ (github.event_name == 'workflow_dispatch' && !inputs.publish) && 'dry' || 'live' }}
   cancel-in-progress: false
 
 jobs:
@@ -99,15 +105,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A manual run may only publish from main or a v* tag. Dry runs (publish
-      # unticked) still work from any branch.
+      # Nothing is ever built from a tag, and a release is only ever published
+      # from main. Dry runs (publish unticked) still work from a branch; only
+      # main and release/* reach the signing login (the `release` environment).
       - name: Refuse to publish from another ref
         env:
           PUBLISH: ${{ inputs.publish }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${PUBLISH}" == "true" ]]; then
-            if [[ "${GITHUB_REF}" != "refs/heads/main" && "${GITHUB_REF}" != refs/tags/v* ]]; then
-              echo "::error::Publishing is only allowed from main or a v* tag (this run is on ${GITHUB_REF}). Untick publish for a dry run."
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "::error::Releases are built from main, never from a tag (this run is on ${GITHUB_REF}). To re-cut a version: Run workflow on main with publish ticked."
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" || "${PUBLISH}" == "true" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+              echo "::error::Publishing is only allowed from main (this run is on ${GITHUB_REF}). Untick publish for a dry run."
               exit 1
             fi
           fi
@@ -119,22 +130,35 @@ jobs:
           VERSION=$(python3 -c "import re; print(re.search(r'APP_VERSION = \"(.+?)\"', open('app.py').read()).group(1))")
           echo "APP_VERSION=$VERSION"
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
-          # Explicit tag push or manual dispatch always builds.
-          if [[ "${GITHUB_REF}" == refs/tags/* || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            echo "Explicit release trigger (${GITHUB_EVENT_NAME} ${GITHUB_REF})."
+          # A manual run always builds.
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual run (${GITHUB_REF})."
             echo "GO=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Branch push: build only if this version has no published release yet.
           # Checking the RELEASE (not just the tag) means a previously FAILED
           # build self-heals on the next push instead of being locked out.
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release v$VERSION already published, nothing to do."
-            echo "GO=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "No release for v$VERSION yet: building and publishing."
-            echo "GO=true" >> "$GITHUB_OUTPUT"
-          fi
+          # Only GitHub's own "release not found" counts as "not released": any
+          # other failure (a network or API fault) used to read as "not
+          # released" too, and an ordinary push would then have rebuilt and
+          # overwritten a published version with newer code under its number.
+          for attempt in 1 2 3; do
+            if out=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
+              echo "Release v$VERSION already published, nothing to do."
+              echo "GO=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if grep -qi "release not found" <<<"$out"; then
+              echo "No release for v$VERSION yet: building and publishing."
+              echo "GO=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Could not ask GitHub about v$VERSION (attempt $attempt): $out"
+            sleep 10
+          done
+          echo "::error::Could not find out whether v$VERSION is already released, so nothing was built. Re-run this job."
+          exit 1
 
       # Names come from brand.py (stdlib only). DIST_EXE, UPDATE_ASSET and
       # SETUP_ASSET are frozen; PRODUCT_NAME and DOWNLOAD_ASSET follow the product name.
@@ -184,8 +208,9 @@ jobs:
   # JOB 1 of the chain. The only job that installs PyPI packages and builds
   # PyInstaller. It has NO permissions, no environment and no secret, so a
   # hijacked package finds nothing to sign with and nothing to publish with.
-  # (The checkout asks for read access only because the repository is private;
-  # the token is not kept in .git/config.)
+  # (The checkout asks for read access only; the token is not kept in
+  # .git/config. The repository is public, so a dry run's artifact can be
+  # downloaded by any signed-in GitHub user for its three days.)
   build:
     needs: check
     if: ${{ needs.check.outputs.should_release == 'true' }}
@@ -296,8 +321,12 @@ jobs:
   # JOB 2. Signs the exes and the activation script. Holds the signing login
   # (id-token) and NOTHING else: no repository checkout, no Python, no pip.
   # The Azure federated credential trusts the `release` environment, whatever
-  # the trigger. Its deployment rule must allow main AND v* tags, or a tag
-  # re-cut silently loses signing (docs/CODE_SIGNING.md).
+  # the trigger. Its deployment rule allows main and release/* only: never
+  # tags, which any write credential can point at any commit
+  # (docs/CODE_SIGNING.md). The signer's own tools are downloaded fresh on
+  # every run (cache-dependencies: 'false'): the Actions cache can be written
+  # by any job on main, including the ones that run third-party code, and a
+  # restored tool would run here beside the signing login.
   sign-binaries:
     needs: [check, build]
     if: ${{ needs.check.outputs.should_release == 'true' }}
@@ -355,6 +384,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           description: ${{ needs.check.outputs.product_name }}
+          cache-dependencies: 'false'
 
       # dist\<EXE_BASENAME>\<EXE_BASENAME>.exe only: its folder holds nothing else
       # at the top level (the bundled third-party DLLs are in app-<version>\
@@ -373,6 +403,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           description: ${{ needs.check.outputs.product_name }}
+          cache-dependencies: 'false'
 
       # activate.ps1 is the script the installer and every update run through
       # PowerShell. Authenticode-signed with the same certificate, AV engines
@@ -394,6 +425,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           description: ${{ needs.check.outputs.product_name }}
+          cache-dependencies: 'false'
 
       - name: Write the SHA-256 list
         shell: pwsh
@@ -564,6 +596,12 @@ jobs:
     environment: release
     permissions:
       id-token: write
+    # The hash of this job's SHA-256 list. An artifact can be replaced by a
+    # later job in the same run (the test job runs third-party code), and the
+    # list travels inside the artifact it vouches for; a job output cannot be
+    # rewritten, so the publish job checks the list against this.
+    outputs:
+      sums: ${{ steps.sums.outputs.SHA256 }}
     steps:
       - name: Fetch the packaged files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -608,6 +646,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           description: ${{ needs.check.outputs.product_name }}
+          cache-dependencies: 'false'
 
       # Six names, one signed build (a copy keeps the embedded signature):
       #   UPDATE_ASSET          the onefile bridge every pre-1.8 updater fetches. Frozen.
@@ -680,6 +719,7 @@ jobs:
           Remove-Item "dist\rollout.json" -Force
 
       - name: Write the SHA-256 list
+        id: sums
         shell: pwsh
         run: |
           $root = (Resolve-Path dist).Path
@@ -689,6 +729,7 @@ jobs:
           }
           [IO.File]::WriteAllLines($sums, [string[]]$lines)
           Write-Host "$($lines.Count) files hashed"
+          "SHA256=$((Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
 
       - name: Hand over the signed release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -749,10 +790,16 @@ jobs:
 
       - name: Check the SHA-256 list
         shell: pwsh
+        env:
+          SIGNED_SUMS: ${{ needs.sign-installer.outputs.sums }}
         run: |
           $root = (Resolve-Path dist).Path
           $sums = Join-Path $root 'SHA256SUMS'
           if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          # The list itself must be the one the signing job wrote.
+          if ($env:SIGNED_SUMS -notmatch '^[0-9a-f]{64}$') { throw "the signing job gave no hash for its SHA-256 list" }
+          $got = (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:SIGNED_SUMS) { throw "SHA256SUMS is not the list the signing job wrote ($got, expected $env:SIGNED_SUMS)" }
           $want = @{}
           foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
           $have = @{}
@@ -825,7 +872,9 @@ jobs:
           DIST_DIR: ${{ needs.check.outputs.dist_dir }}
           DIST_EXE: ${{ needs.check.outputs.dist_exe }}
         run: |
-          python tools/vt_report.py --out dist/selftest/virustotal.json `
+          # -I -S: standard library only. The packages installed above (and any
+          # start-up hook one of them carries) are not loaded beside the key.
+          python -I -S tools/vt_report.py --out dist/selftest/virustotal.json `
             "dist/$env:SETUP_ASSET" "dist/$env:UPDATE_ASSET" "dist/$env:DIST_DIR/$env:DIST_EXE"
           if ($LASTEXITCODE -ne 0) { throw "VirusTotal: Microsoft flags this build" }
 
@@ -849,7 +898,7 @@ jobs:
   # files, checks the SHA-256 list once more, and hands them to the release
   # action. No checkout, no signing login.
   publish:
-    needs: [check, test]
+    needs: [check, sign-installer, test]
     if: ${{ needs.check.outputs.should_release == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
     runs-on: windows-latest
     permissions:
@@ -863,10 +912,16 @@ jobs:
 
       - name: Check the SHA-256 list
         shell: pwsh
+        env:
+          SIGNED_SUMS: ${{ needs.sign-installer.outputs.sums }}
         run: |
           $root = (Resolve-Path dist).Path
           $sums = Join-Path $root 'SHA256SUMS'
           if (-not (Test-Path -LiteralPath $sums)) { throw "SHA256SUMS missing" }
+          # The list itself must be the one the signing job wrote.
+          if ($env:SIGNED_SUMS -notmatch '^[0-9a-f]{64}$') { throw "the signing job gave no hash for its SHA-256 list" }
+          $got = (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $env:SIGNED_SUMS) { throw "SHA256SUMS is not the list the signing job wrote ($got, expected $env:SIGNED_SUMS)" }
           $want = @{}
           foreach ($line in [IO.File]::ReadAllLines($sums)) { $h, $p = $line -split '  ', 2; $want[$p] = $h }
           $have = @{}
@@ -886,6 +941,26 @@ jobs:
         run: |
           foreach ($n in $env:FILES.Split('|')) {
             if (-not (Test-Path "dist\$n")) { throw "missing release asset $n" }
+          }
+
+      # Last look before the world gets them, with Windows' own check and no
+      # third-party code: every exe is validly signed by the signer the trusted
+      # check job read from brand.py.
+      - name: Verify signature before publishing
+        if: ${{ needs.check.outputs.sign == 'true' }}
+        shell: pwsh
+        env:
+          UPDATE_ASSET: ${{ needs.check.outputs.update_asset }}
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+          DOWNLOAD_ASSET: ${{ needs.check.outputs.download_asset }}
+          LEGACY_SETUP_ASSET: ${{ needs.check.outputs.legacy_setup_asset }}
+          SIGNER: ${{ needs.check.outputs.signer }}
+        run: |
+          foreach ($f in @("dist\$env:UPDATE_ASSET", "dist\$env:SETUP_ASSET", "dist\$env:LEGACY_SETUP_ASSET", "dist\$env:DOWNLOAD_ASSET")) {
+            $sig = Get-AuthenticodeSignature $f
+            Write-Host "$f  status: $($sig.Status)  signer: $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "Signature invalid on ${f}: $($sig.Status)" }
+            if ($sig.SignerCertificate.Subject -ne $env:SIGNER) { throw "Signer on ${f} is '$($sig.SignerCertificate.Subject)', not '$env:SIGNER'" }
           }
 
       - name: Publish versioned release

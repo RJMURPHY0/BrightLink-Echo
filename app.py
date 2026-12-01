@@ -398,6 +398,8 @@ class WhisperFlowApp:
             device_label="desktop",
             local_flag=lambda _cfg=config: getattr(_cfg, "voice_training_local", None),
             set_local_flag=_set_voice_local,
+            # A backfill sends only the signed-in account's own dictations.
+            owned=self._own_recording_names,
         )
 
         # ── UI components ──────────────────────────────────────────────
@@ -3299,7 +3301,8 @@ class WhisperFlowApp:
                 _inject_exc = str(e)
                 print(f"[App] Injection error (popup will still appear): {e}")
 
-            if result and getattr(self.config, "auto_enter", False):
+            if (result and getattr(self.config, "auto_enter", False)
+                    and self._auto_enter_allowed()):
                 import keyboard as kb
                 time.sleep(0.05)
                 try:
@@ -3954,6 +3957,18 @@ class WhisperFlowApp:
                     _json.dump(terms, f, ensure_ascii=False)
             except Exception:
                 pass
+
+    @staticmethod
+    def _auto_enter_allowed() -> bool:
+        """Auto-Enter is never pressed into a console window (Windows Terminal,
+        cmd, PowerShell, PuTTY and the like): there Enter runs whatever was
+        just dictated as a command, so the person presses it themselves."""
+        from injector import foreground_is_console
+        if foreground_is_console():
+            print("[App] Auto-Enter withheld: the text went into a console "
+                  "window.")
+            return False
+        return True
 
     @staticmethod
     def _is_email_window(hwnd: int, app: dict) -> bool:
@@ -4829,6 +4844,15 @@ class WhisperFlowApp:
             self.tray.set_user_email(auth.user_email or "")
         print(f"[App] Signed in as {runtime_log.mask_email(auth.user_email)}")
         self._adopt_user_libraries(auth.user_email or "")
+        if self.db.is_enabled:
+            # Sign-out forgets the last account's CRM names and sign-off
+            # name, so load this account's (as _on_authenticated does).
+            threading.Thread(
+                target=self._load_estate_vocab, daemon=True, name="estate-vocab"
+            ).start()
+            threading.Thread(
+                target=self._load_sender_name, daemon=True, name="sender-name"
+            ).start()
         self.cloud_sync.start()
 
     def _sign_out(self) -> None:
@@ -4836,8 +4860,12 @@ class WhisperFlowApp:
         print("[App] Signing out...")
         self._auth.sign_out()
         self._auth.sign_in_offline()   # back to offline state immediately
+        # The reverse of sign-in: the logger must not keep sending through
+        # the signed-out person's client.
+        self.db.set_client(None)
         self.db.set_user(None)
         self.stats.set_user(None)
+        self._forget_account_names()
         self.cloud_sync.stop()
         self.cloud_sync.refresh_status()
         if self.tray:
@@ -4845,6 +4873,24 @@ class WhisperFlowApp:
         if self.app_window._root:
             self.app_window._root.after(0, self.app_window._apply_auth_ui)
         print("[App] Signed out, running in offline mode.")
+
+    def _forget_account_names(self) -> None:
+        """Drop the signed-out account's CRM names and sign-off name, in
+        memory and in the offline cache, so the next account on this PC never
+        gets them as hotwords or as its email sign-off."""
+        self._estate_terms = []
+        self._estate_vocab = ""
+        self._sender_name = ""
+        popup = getattr(self, "popup", None)
+        if popup is not None:
+            popup.set_sender_name("")
+        cache_path = os.path.join(data_paths.roaming_dir(), "estate-vocab.json")
+        try:
+            os.remove(cache_path)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            print(f"[App] Could not delete the CRM names cache: {e}")
 
     def _remote_sign_out(self) -> None:
         """End a rejected session and show the existing sign-in page."""

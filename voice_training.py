@@ -230,7 +230,7 @@ class VoiceTrainer:
     """
 
     def __init__(self, token_provider, device_label: str = "desktop",
-                 local_flag=None, set_local_flag=None):
+                 local_flag=None, set_local_flag=None, owned=None):
         # A callable, not a token: the desktop session refreshes, and a token
         # captured at construction would be stale within the hour.
         self._token_provider = token_provider
@@ -243,6 +243,12 @@ class VoiceTrainer:
         # With no accessor given the local gate is not applied.
         self._local_flag = local_flag
         self._set_local_flag = set_local_flag
+        # owned() -> the file names of the signed-in account's own saved
+        # dictations (None when its history cannot be read). The audio folder
+        # is per Windows profile, not per account: on a PC two accounts share,
+        # a backfill must never send one person's voice to the other's
+        # profile. Same source as Voice Isolation's.
+        self._owned_fn = owned
         self._consent = None          # None = not yet known
         self._lock = threading.Lock()
         self._backfilling = False
@@ -378,10 +384,25 @@ class VoiceTrainer:
                     _report("Sign in first.")
                     return
 
+                # Only this account's own dictations. No way to tell whose
+                # they are (or unreadable history): nothing is sent.
+                owned = None
+                if self._owned_fn is not None:
+                    try:
+                        owned = self._owned_fn()
+                    except Exception as exc:
+                        print(f"[VoiceTraining] could not read whose "
+                              f"dictations these are: {exc}")
+                if owned is None:
+                    _report("Could not check which saved dictations are "
+                            "yours, so nothing was sent.")
+                    return
+                owned = set(owned)
+
                 try:
                     folder = audio_store.audio_dir()
                     paths = [os.path.join(folder, n) for n in os.listdir(folder)
-                             if n.lower().endswith(".wav")]
+                             if n.lower().endswith(".wav") and n in owned]
                 except Exception as exc:
                     _report(f"Could not read saved audio: {exc}")
                     return
