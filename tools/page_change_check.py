@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 import _screen_guard  # noqa: E402
 
 OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else tempfile.mkdtemp(
-    prefix="echo_page_check_", dir=os.path.join(REPO, os.pardir))
+    prefix="echo_page_check_")  # system temp, never the Code folder
 os.makedirs(OUT, exist_ok=True)
 # Pixel change (mean abs, 0-255, half-size greyscale) that counts as a frame.
 _CHANGE = 0.05

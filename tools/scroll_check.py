@@ -49,7 +49,7 @@ _ONLY = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--only=")]
 SURFACE = "--surface" in sys.argv
 _ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 OUT = os.path.abspath(_ARGS[0]) if _ARGS else tempfile.mkdtemp(
-    prefix="echo_scroll_check_", dir=os.path.join(REPO, os.pardir))
+    prefix="echo_scroll_check_")  # system temp, never the Code folder
 os.makedirs(OUT, exist_ok=True)
 # page_change_check reads its own out_dir from argv when imported.
 sys.argv = sys.argv[:1] + [OUT]
