@@ -27,10 +27,15 @@ final class Bridge: @unchecked Sendable {
     private var observers: [Signal: [UUID: () -> Void]] = [:]
     private let lock = NSLock()
 
-    init(appGroup: String = Brand.appGroup) {
-        containerURL = FileManager.default
+    convenience init(appGroup: String = Brand.appGroup) {
+        self.init(directory: FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: appGroup)?
-            .appendingPathComponent("bridge", isDirectory: true)
+            .appendingPathComponent("bridge", isDirectory: true))
+    }
+
+    /// Uses `directory` as the shared folder (tests pass a temporary one).
+    init(directory: URL?) {
+        containerURL = directory
         encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
         decoder = JSONDecoder()
@@ -80,6 +85,40 @@ final class Bridge: @unchecked Sendable {
         var ids = consumedResultIDs().filter { $0 != id }
         ids.append(id)
         write(Array(ids.suffix(50)), to: "consumed.json")
+    }
+
+    // MARK: Pending request
+
+    /// The request a keyboard is waiting on, if it is still within its life.
+    func readPending(now: Date = Date()) -> PendingRequest? {
+        guard let pending = read(PendingRequest.self, from: "pending.json"),
+              now.timeIntervalSince(pending.createdAt) < ResultClaim.pendingLifetime else { return nil }
+        return pending
+    }
+
+    /// Records that a keyboard asked for `id`. Replaces any earlier request.
+    @discardableResult
+    func setPending(_ id: UUID, now: Date = Date()) -> Bool {
+        write(PendingRequest(requestID: id, createdAt: now), to: "pending.json")
+    }
+
+    func clearPending() {
+        guard let url = url("pending.json") else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Claims `result` for the keyboard that asked for it. True exactly once
+    /// per result: the request is cleared and the result marked consumed
+    /// before this returns, so a second keyboard instance gets nothing.
+    /// `memoryID` is the asking keyboard's own copy of the ID, used only if
+    /// the stored one could not be written.
+    func claim(_ result: DictationResult, memoryID: UUID? = nil, now: Date = Date()) -> Bool {
+        let pendingID = readPending(now: now)?.requestID ?? memoryID
+        guard ResultClaim.accepts(result: result, pendingID: pendingID,
+                                  consumed: consumedResultIDs(), now: now) else { return false }
+        markConsumed(result.requestID)
+        clearPending()
+        return true
     }
 
     private func read<T: Decodable>(_ type: T.Type, from name: String) -> T? {

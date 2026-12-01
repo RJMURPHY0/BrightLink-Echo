@@ -31,6 +31,65 @@ final class BridgeTests: XCTestCase {
         XCTAssertTrue(DictationController.hasSpeech(tone))
     }
 
+    // MARK: Result claim (a dictation lands only in the keyboard that asked)
+
+    private func makeBridge() -> Bridge {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("echo-bridge-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return Bridge(directory: dir)
+    }
+
+    private func result(_ id: UUID, age: TimeInterval = 1) -> DictationResult {
+        DictationResult(requestID: id, text: "hello", createdAt: Date().addingTimeInterval(-age))
+    }
+
+    func testFreshResultWithOtherRequestIDIsNotInserted() {
+        let bridge = makeBridge()
+        bridge.setPending(UUID())
+        XCTAssertFalse(bridge.claim(result(UUID())))
+        // And with no request at all, a fresh result is still refused.
+        let other = makeBridge()
+        XCTAssertFalse(other.claim(result(UUID())))
+    }
+
+    func testRecreatedKeyboardClaimsItsOwnResultExactlyOnce() {
+        let bridge = makeBridge()
+        let id = UUID()
+        bridge.setPending(id)
+        // A recreated keyboard has no memory of the ID, only the shared folder.
+        XCTAssertEqual(bridge.readPending()?.requestID, id)
+        XCTAssertTrue(bridge.claim(result(id), memoryID: nil))
+        XCTAssertFalse(bridge.claim(result(id), memoryID: nil))
+    }
+
+    func testStaleResultIsNotInserted() {
+        let bridge = makeBridge()
+        let id = UUID()
+        bridge.setPending(id)
+        XCTAssertFalse(bridge.claim(result(id, age: ResultClaim.freshness + 1)))
+    }
+
+    func testSecondKeyboardAfterClaimGetsNothing() {
+        let bridge = makeBridge()
+        let id = UUID()
+        bridge.setPending(id)
+        XCTAssertTrue(bridge.claim(result(id)))
+        XCTAssertNil(bridge.readPending())
+        // Another keyboard instance, even one that still remembers the ID.
+        XCTAssertFalse(bridge.claim(result(id), memoryID: id))
+        XCTAssertFalse(bridge.claim(result(id), memoryID: nil))
+    }
+
+    func testPendingRequestExpires() {
+        let bridge = makeBridge()
+        let id = UUID()
+        bridge.setPending(id, now: Date().addingTimeInterval(-(ResultClaim.pendingLifetime + 1)))
+        XCTAssertNil(bridge.readPending())
+        XCTAssertFalse(bridge.claim(result(id)))
+    }
+
     func testSecondStepCodeCleaning() {
         let app = SecondStepMethod(factorID: "f", kind: "app")
         XCTAssertEqual(app.clean("12 34-56789"), "123456")

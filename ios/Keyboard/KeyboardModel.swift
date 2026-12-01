@@ -42,6 +42,9 @@ final class KeyboardModel: ObservableObject {
         hasFullAccess = controller?.hasFullAccess ?? false
         needsGlobe = controller?.needsInputModeSwitchKey ?? true
         style = settings.style
+        // A recreated keyboard picks its own request back up from the shared
+        // folder; nothing else lets it insert a result.
+        if pendingRequestID == nil { pendingRequestID = bridge.readPending()?.requestID }
         if token == nil {
             // Bridge delivers on the main queue.
             token = bridge.observe(.state) { [weak self] in
@@ -81,11 +84,10 @@ final class KeyboardModel: ObservableObject {
 
     private func maybeInsert(_ result: DictationResult) {
         guard hasFullAccess else { return }
-        let fresh = Date().timeIntervalSince(result.createdAt) < 45
-        let mine = result.requestID == pendingRequestID
-        guard mine || fresh else { return }
-        guard !bridge.consumedResultIDs().contains(result.requestID) else { return }
-        bridge.markConsumed(result.requestID)
+        // Only the keyboard that asked for this dictation types it, once.
+        // A merely recent result is never enough: it could belong to another
+        // app or field.
+        guard bridge.claim(result, memoryID: pendingRequestID) else { return }
         pendingRequestID = nil
         insertDictation(result.text)
         if settings.haptics { notify.notificationOccurred(.success) }
@@ -130,6 +132,7 @@ final class KeyboardModel: ObservableObject {
         case .ready, .failed:
             let command = BridgeCommand(kind: .start, style: style)
             pendingRequestID = command.id
+            bridge.setPending(command.id)
             bridge.send(command)
             phase = .recording  // optimistic; the app confirms within ~100 ms
             startPolling()
@@ -142,6 +145,7 @@ final class KeyboardModel: ObservableObject {
             // The mic can only be opened by the app in the foreground.
             let id = UUID()
             pendingRequestID = id
+            bridge.setPending(id)
             openApp(path: "dictate", query: [URLQueryItem(name: "request", value: id.uuidString),
                                              URLQueryItem(name: "style", value: style.rawValue)])
         }
@@ -150,6 +154,7 @@ final class KeyboardModel: ObservableObject {
     func cancelTapped() {
         bridge.send(BridgeCommand(kind: .cancel, requestID: pendingRequestID))
         pendingRequestID = nil
+        bridge.clearPending()
         phase = .ready
     }
 

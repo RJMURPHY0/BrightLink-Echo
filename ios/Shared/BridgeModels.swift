@@ -50,6 +50,31 @@ struct DictationResult: Codable, Equatable, Sendable {
     var createdAt: Date
 }
 
+/// The dictation a keyboard has asked for and not yet received. Kept in the
+/// App Group so a keyboard iOS recreates mid-dictation can still claim it.
+struct PendingRequest: Codable, Equatable, Sendable {
+    var requestID: UUID
+    var createdAt: Date
+}
+
+/// Who may insert a result. A result is typed only by a keyboard that asked
+/// for it (its request ID is the pending one) and only once. Freshness is an
+/// extra bound on top of that, never a way in on its own.
+enum ResultClaim {
+    /// A result older than this is never inserted.
+    static let freshness: TimeInterval = 45
+    /// A request nobody claimed within this long is forgotten. Long enough
+    /// to open the app, speak and come back.
+    static let pendingLifetime: TimeInterval = 600
+
+    static func accepts(result: DictationResult, pendingID: UUID?, consumed: [UUID],
+                        now: Date = Date()) -> Bool {
+        guard let pendingID, result.requestID == pendingID else { return false }
+        guard !consumed.contains(result.requestID) else { return false }
+        return now.timeIntervalSince(result.createdAt) < freshness
+    }
+}
+
 /// A request from the keyboard. IDs make every command idempotent: the app
 /// ignores a command ID it has already handled.
 struct BridgeCommand: Codable, Equatable, Sendable {
