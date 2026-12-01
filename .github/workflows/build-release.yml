@@ -810,23 +810,6 @@ jobs:
           if ($bad.Count -gt 0) { throw "SHA-256 list does not match: $(($bad | Select-Object -First 5) -join ', ')" }
           Write-Host "$($want.Count) files match the SHA-256 list"
 
-      - name: Cache the speech model
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~\AppData\Local\BrightLink Echo\models
-          key: parakeet-${{ hashFiles('asr_engine.py') }}
-
-      - name: Install and self-test
-        shell: pwsh
-        env:
-          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
-          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          python -c "import sys, asr_engine; sys.exit(0 if asr_engine.download_model() else 1)"
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=selftest: speech model download::asr_engine.download_model() failed on the runner"; throw "speech model download failed" }
-          python tools/selftest_install.py --setup "dist\$env:SETUP_ASSET" --onefile "dist\$env:DIST_EXE" --report "dist\selftest"
-
       # ── VirusTotal scan ───────────────────────────────────────────────────
       # Uploads what people and updaters run to VirusTotal and prints the
       # analysis URLs, so the AV detection rate is visible on every build
@@ -835,6 +818,10 @@ jobs:
       # it. A step `if` cannot read `secrets`, so "Check for a VirusTotal key"
       # exposes only whether it exists, and the scan steps alone receive the key.
       # Purely informational: never fails the build.
+      # The upload goes BEFORE the self-test on purpose: VirusTotal takes two to
+      # five minutes to analyse, and the self-test takes about a minute and a
+      # half, so the two now overlap instead of running one after the other.
+      # The verdict is still read after the self-test, and still gates publish.
       - name: Check for a VirusTotal key
         id: vt
         shell: pwsh
@@ -855,6 +842,23 @@ jobs:
             dist/${{ needs.check.outputs.setup_asset }}
             dist/${{ needs.check.outputs.update_asset }}
             dist/${{ needs.check.outputs.dist_dir }}/${{ needs.check.outputs.dist_exe }}
+
+      - name: Cache the speech model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\BrightLink Echo\models
+          key: parakeet-${{ hashFiles('asr_engine.py') }}
+
+      - name: Install and self-test
+        shell: pwsh
+        env:
+          SETUP_ASSET: ${{ needs.check.outputs.setup_asset }}
+          DIST_EXE: ${{ needs.check.outputs.dist_exe }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          python -c "import sys, asr_engine; sys.exit(0 if asr_engine.download_model() else 1)"
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=selftest: speech model download::asr_engine.download_model() failed on the runner"; throw "speech model download failed" }
+          python tools/selftest_install.py --setup "dist\$env:SETUP_ASSET" --onefile "dist\$env:DIST_EXE" --report "dist\selftest"
 
       # Reads the verdict the upload only linked to: every flagging engine goes
       # to the job summary and dist/selftest/virustotal.json. Warns on any
