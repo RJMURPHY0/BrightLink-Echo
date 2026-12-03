@@ -26,3 +26,25 @@ Mutation proof (each change made, test failed, restored with `git checkout -- <p
 **Bugs found**: none.
 
 **Next**: more pure helpers (`list_format`, `spoken_commands`, `stats` date helpers, `word_confidence`), a deeper audit of `stream_session` seams if tests cannot cover them.
+
+## 2026-12-03
+
+**Branch**: `claude/holiday-work` existed; checked out from origin and merged `origin/main` cleanly.
+
+**1. Can the tests run here?** Partly, same as 2026-12-01. `python3 -m unittest discover -s tests -p 'test_*.py'`: 1377 tests, 31 failures, 163 errors, 100 skipped (Windows-only or missing packages). Pure-logic tests run.
+
+**2. New tests (1 file, 11 tests, all pass, 1 expected failure)**
+- `tests/test_holiday_spoken_numbers.py`: `spoken_commands._words_to_number`, digit runs, percent, "times speed".
+
+Mutation proof (restored with `git checkout -- spoken_commands.py`, `git status` clean apart from the new file):
+- percent output changed from `%` to `pct`: 2 failures.
+- hundred scale changed from x100 to x10: 1 failure.
+- Existing `tests/test_spoken_symbols.py` still passes with the new file.
+
+**3. Fixes: none.** Queue not re-read (database tool not needed; 2026-12-01 found nothing safe and reproducible).
+
+**4. Audit.** Not needed tonight.
+
+**Bugs found (1)**: `apply_spoken_commands("three point five percent")` gives "three point 5%", not "3.5%". Marked `expectedFailure` in the new test with a `BUG found by holiday tests 2026-12-03:` comment. Also noted: `_words_to_number("nineteen ninety nine")` gives 118 (only used before "percent", so low impact). No code changed.
+
+**Next**: tests for `sentence_end`, `word_fixes` gaps, `stats` date helpers; audit of `stream_session` seams.
