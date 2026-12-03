@@ -410,15 +410,19 @@ class WorkflowTests(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             self.text = f.read()
         self.wf = yaml.safe_load(self.text)
-        self.steps = {s.get("name"): s for s in self.wf["jobs"]["build-windows"]["steps"]}
+        # The release is a chain of jobs (docs/decisions/release-updater.md,
+        # 2026-12-01); step names are unique across it except the repeated
+        # SHA-256 list and Azure login steps, which no test here reads.
+        self.steps = {s.get("name"): s for job in self.wf["jobs"].values()
+                      for s in job.get("steps", [])}
 
     def test_both_assets_are_published_from_one_build(self):
         files = self.steps["Publish versioned release"]["with"]["files"]
-        self.assertIn("steps.version.outputs.UPDATE_ASSET", files)
-        self.assertIn("steps.version.outputs.DOWNLOAD_ASSET", files)
+        self.assertIn("needs.check.outputs.update_asset", files)
+        self.assertIn("needs.check.outputs.download_asset", files)
         copy = self.steps["Name the release assets"]["run"]
         self.assertIn('"dist\\$env:DIST_EXE" "dist\\$env:UPDATE_ASSET"', copy)
-        read = self.steps["Read version and product names"]["run"]
+        read = self.steps["Read product and asset names"]["run"]
         self.assertIn("brand.UPDATE_ASSET", read)
         self.assertIn("brand.EXE_BASENAME", read)
 
@@ -426,17 +430,26 @@ class WorkflowTests(unittest.TestCase):
         on = self.wf.get("on", self.wf.get(True))
         publish = on["workflow_dispatch"]["inputs"]["publish"]
         self.assertIs(False, publish["default"])
-        self.assertIn("inputs.publish", self.steps["Publish versioned release"]["if"])
+        self.assertIn("inputs.publish", self.wf["jobs"]["publish"]["if"])
         self.assertIn("!inputs.publish", self.steps["Keep the build for inspection (dry run)"]["if"])
 
     def test_signing_uses_oidc_and_no_stored_secret(self):
         # Least privilege (security review 2026-10-27): nothing workflow-wide,
         # the release gate reads only, the build job alone publishes and signs.
+        # 2026-12-01: the job that installs PyPI packages holds no login and no
+        # write right; the two jobs that sign hold only id-token; the job that
+        # publishes holds only contents: write. tests/test_release_workflow_isolation.py
+        # pins the same split for every workflow.
+        jobs = self.wf["jobs"]
         self.assertEqual({}, self.wf["permissions"])
-        self.assertEqual({"contents": "read"}, self.wf["jobs"]["check"]["permissions"])
-        self.assertEqual({"contents": "write", "id-token": "write"},
-                         self.wf["jobs"]["build-windows"]["permissions"])
-        self.assertEqual("release", self.wf["jobs"]["build-windows"]["environment"])
+        self.assertEqual({"contents": "read"}, jobs["check"]["permissions"])
+        self.assertEqual({"contents": "read"}, jobs["build"]["permissions"])
+        self.assertNotIn("environment", jobs["build"])
+        for name in ("sign-binaries", "sign-installer"):
+            self.assertEqual({"id-token": "write"}, jobs[name]["permissions"])
+            self.assertEqual("release", jobs[name]["environment"])
+        self.assertEqual({"contents": "write"}, jobs["publish"]["permissions"])
+        self.assertNotIn("environment", jobs["publish"])
         self.assertTrue(self.steps["Sign executable (Azure Artifact Signing)"]["uses"]
                         .startswith("azure/artifact-signing-action@"))
         self.assertTrue(self.steps["Azure login (GitHub OIDC)"]["uses"].startswith("azure/login@"))
@@ -452,8 +465,9 @@ class WorkflowTests(unittest.TestCase):
                 if uses.startswith("./.github/workflows/"):   # this repo's own workflow, same commit
                     continue
                 self.assertRegex(uses, r"@[0-9a-f]{40}$", msg=f"{wf}: {uses}")
-        self.assertNotIn("VT_API_KEY", str(self.wf["jobs"]["build-windows"].get("env", {})))
-        holders = [s.get("name") for s in self.wf["jobs"]["build-windows"]["steps"]
+        for job in self.wf["jobs"].values():
+            self.assertNotIn("VT_API_KEY", str(job.get("env", {})))
+        holders = [s.get("name") for job in self.wf["jobs"].values() for s in job.get("steps", [])
                    if "VT_API_KEY" in str(s.get("env", {})) + str(s.get("with", {}))]
         self.assertEqual(["Check for a VirusTotal key", "Scan with VirusTotal",
                           "Read the VirusTotal verdict"], holders)
@@ -477,9 +491,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual("whitelisting.avast.com", job["env"]["AVAST_HOST"])
         caller = self.wf["jobs"]["avast-whitelist"]
         self.assertEqual("./.github/workflows/avast-whitelist.yml", caller["uses"])
-        self.assertEqual(["build-windows"], [caller["needs"]] if isinstance(caller["needs"], str) else caller["needs"])
+        self.assertEqual(["check", "publish"], [caller["needs"]] if isinstance(caller["needs"], str) else caller["needs"])
         self.assertEqual(set(on["workflow_call"]["secrets"]), set(caller["secrets"]))
-        self.assertNotIn("AVAST", str(self.wf["jobs"]["build-windows"]))
+        for name, other in self.wf["jobs"].items():
+            if name != "avast-whitelist":
+                self.assertNotIn("AVAST", str(other), name)
         up = {s.get("name"): s for s in job["steps"]}["Upload to Avast"]
         self.assertTrue(up["continue-on-error"])
         self.assertIn("StrictHostKeyChecking=yes", up["run"])
@@ -496,8 +512,12 @@ class WorkflowTests(unittest.TestCase):
 
     # ── The installed layout (v1.8.0) ─────────────────────────────────────
 
-    def _order(self):
-        return [s.get("name") for s in self.wf["jobs"]["build-windows"]["steps"]]
+    def _names(self, job):
+        return [s.get("name") for s in self.wf["jobs"][job]["steps"]]
+
+    def _needs(self, job):
+        needs = self.wf["jobs"][job]["needs"]
+        return [needs] if isinstance(needs, str) else needs
 
     def test_every_release_carries_all_six_assets(self):
         # v1.8.0 to v1.8.4 copies fetch the installer and rollout file under the legacy
@@ -506,9 +526,9 @@ class WorkflowTests(unittest.TestCase):
         check = self.steps["Check the release has every asset"]["env"]["FILES"]
         for out in ("UPDATE_ASSET", "SETUP_ASSET", "DOWNLOAD_ASSET", "ROLLOUT_ASSET",
                     "LEGACY_SETUP_ASSET", "LEGACY_ROLLOUT_ASSET"):
-            self.assertIn(f"steps.version.outputs.{out}", files)
-            self.assertIn(f"steps.version.outputs.{out}", check)
-        read = self.steps["Read version and product names"]["run"]
+            self.assertIn(f"needs.check.outputs.{out.lower()}", files)
+            self.assertIn(f"needs.check.outputs.{out.lower()}", check)
+        read = self.steps["Read product and asset names"]["run"]
         for name in ("brand.SETUP_UPDATE_ASSET", "brand.ROLLOUT_ASSET", "brand.SIGNER_SUBJECT",
                      "brand.LEGACY_SETUP_UPDATE_ASSET", "brand.LEGACY_ROLLOUT_ASSET"):
             self.assertIn(name, read)
@@ -518,16 +538,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('"dist\\installer\\$env:SETUP_ASSET" "dist\\$env:DOWNLOAD_ASSET"', copy)
 
     def test_every_shipped_exe_is_signed_and_checked_for_our_signer(self):
-        order = self._order()
         for step in ("Sign executable (Azure Artifact Signing)",
                      "Sign installed-layout executable", "Sign installer"):
             self.assertTrue(self.steps[step]["uses"].startswith("azure/artifact-signing-action@"))
-        # The onedir exe is signed before the manifest describes it and before
-        # the installer packs it; the installer after it is built.
-        self.assertLess(order.index("Sign installed-layout executable"),
-                        order.index("Write the installed-layout manifest"))
-        self.assertLess(order.index("Write the installed-layout manifest"), order.index("Build installer"))
-        self.assertLess(order.index("Build installer"), order.index("Sign installer"))
+        # The onedir exe is signed (job sign-binaries) before the manifest
+        # describes it and before the installer packs it (job package, which
+        # needs sign-binaries); the installer is signed after it is built (job
+        # sign-installer, which needs package).
+        self.assertIn("Sign installed-layout executable", self._names("sign-binaries"))
+        self.assertIn("sign-binaries", self._needs("package"))
+        package = self._names("package")
+        self.assertLess(package.index("Write the installed-layout manifest"), package.index("Build installer"))
+        self.assertIn("package", self._needs("sign-installer"))
+        self.assertIn("Sign installer", self._names("sign-installer"))
         verify = self.steps["Verify signature"]["run"]
         for f in ("$env:UPDATE_ASSET", "$env:SETUP_ASSET", "$env:LEGACY_SETUP_ASSET",
                   "$env:DOWNLOAD_ASSET", "$env:DIST_DIR\\$env:DIST_EXE"):
@@ -535,20 +558,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("$env:SIGNER", verify)
 
     def test_inno_setup_is_pinned_by_version_and_hash(self):
-        env = self.wf["jobs"]["build-windows"]["env"]
+        env = self.wf["jobs"]["package"]["env"]
         self.assertRegex(env["INNO_VERSION"], r"^\d+\.\d+\.\d+$")
         self.assertIn(env["INNO_VERSION"], env["INNO_URL"])
         self.assertRegex(env["INNO_SHA256"], r"^[0-9a-f]{64}$")
         self.assertIn("$env:INNO_SHA256", self.steps["Install Inno Setup (pinned)"]["run"])
 
     def test_the_installed_build_is_proven_before_anything_is_published(self):
-        order = self._order()
         self.assertIn("tools/selftest_install.py", self.steps["Install and self-test"]["run"])
         self.assertNotIn("continue-on-error", self.steps["Install and self-test"])
-        for later in ("Check the release has every asset", "Publish versioned release"):
-            self.assertLess(order.index("Install and self-test"), order.index(later))
-        self.assertLess(order.index("Check the release has every asset"),
-                        order.index("Publish versioned release"))
+        # The self-test runs in job test, on the signed files, and only a
+        # successful test lets job publish start.
+        self.assertIn("Install and self-test", self._names("test"))
+        self.assertIn("sign-installer", self._needs("test"))
+        self.assertIn("test", self._needs("publish"))
+        publish = self._names("publish")
+        self.assertLess(publish.index("Check the release has every asset"),
+                        publish.index("Publish versioned release"))
 
     def test_releases_never_build_concurrently(self):
         self.assertIs(False, self.wf["concurrency"]["cancel-in-progress"])

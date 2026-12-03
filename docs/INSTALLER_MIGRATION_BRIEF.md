@@ -53,7 +53,7 @@ That causes two problems:
 - `collect_all` runs over 24 packages. The runtime hook is `rthook_sounddevice.py`, which puts `_MEIPASS\_sounddevice_data\portaudio-binaries` on PATH.
 
 ### CI: `.github/workflows/build-release.yml`
-- The `check` job reads `APP_VERSION` from `app.py`. It only builds if no release exists for that version. A tag push forces a build; `workflow_dispatch` is a **dry run** unless `publish` is ticked.
+- The `check` job reads `APP_VERSION` from `app.py`. It only builds if no release exists for that version. A tag starts nothing (2026-12-01); `workflow_dispatch` is a **dry run** unless `publish` is ticked, and publishes only from `main`.
 - The build uses `uv pip install ... -c constraints.txt` (never remove the `-c`), then `pyinstaller --noconfirm --clean echo.spec`.
 - Signing:
   - `azure/login` uses OIDC.

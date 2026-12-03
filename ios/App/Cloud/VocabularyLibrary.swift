@@ -26,18 +26,19 @@ final class VocabularyLibrary: ObservableObject {
     }
 
     private let service = SupabaseService()
-    private let fileURL: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private let files: LibraryFiles
+    /// The account these terms belong to; nil while signed out (and for a
+    /// file written before accounts were recorded, which the next sign-in adopts).
+    private(set) var owner: String?
+
+    /// `directory` is for tests; the app always uses Application Support.
+    init(directory: URL? = nil) {
+        let dir = directory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("library.json")
-    }()
-
-    private struct FileModel: Codable {
-        var vocabulary: [Stored<VocabularyEntry>]
-        var snippets: [Stored<Snippet>]
+        files = LibraryFiles(directory: dir)
+        load()
     }
-
-    private init() { load() }
 
     var activeVocabulary: [VocabularyEntry] { vocabulary.map(\.item).filter { !$0.deleted } }
     var activeSnippets: [Snippet] { snippets.map(\.item).filter { !$0.deleted } }
@@ -79,16 +80,45 @@ final class VocabularyLibrary: ObservableObject {
     // MARK: Sync
 
     func accountChanged() {
+        let account = AccountStore.shared
+        use(owner: account.isSignedIn ? account.session?.user.id : nil)
         Task { await sync() }
+    }
+
+    /// Hands the library to `next`: an account ID, or nil when signed out.
+    /// Leaving an account sets its terms aside under that account's own name
+    /// and empties the list, so the next person to sign in never receives
+    /// them (they used to be uploaded into the next account). Nothing is
+    /// lost: the same account gets its set-aside terms back, unsynced edits
+    /// included, the next time it signs in.
+    func use(owner next: String?) {
+        guard next != owner else { return }
+        if let current = owner {
+            files.write(LibraryFiles.Model(vocabulary: vocabulary, snippets: snippets, owner: current),
+                        to: files.aside(for: current))
+            vocabulary = []
+            snippets = []
+        }
+        owner = next
+        if let next, let saved = files.read(files.aside(for: next)) {
+            vocabulary = merge(local: vocabulary, remote: saved.vocabulary)
+            snippets = merge(local: snippets, remote: saved.snippets)
+            files.remove(files.aside(for: next))
+        }
+        persist()
     }
 
     func sync() async {
         let account = AccountStore.shared
         guard account.isSignedIn, let userID = account.session?.user.id,
               let token = await account.validToken() else { return }
+        use(owner: userID)
         do {
             let remoteVocab = try await service.select("user_vocabulary", query: "select=*&user_id=eq.\(userID)", token: token)
             let remoteSnips = try await service.select("user_snippets", query: "select=*&user_id=eq.\(userID)", token: token)
+            // Signed out, or another account signed in, while the network was
+            // answering: these rows are no longer this library's to take.
+            guard owner == userID, account.isSignedIn, account.session?.user.id == userID else { return }
             vocabulary = merge(local: vocabulary, remote: remoteVocab.compactMap(Self.vocab))
             snippets = merge(local: snippets, remote: remoteSnips.compactMap(Self.snippet))
             persist()
@@ -161,20 +191,59 @@ final class VocabularyLibrary: ObservableObject {
     // MARK: Disk
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let model = try? JSONDecoder().decode(FileModel.self, from: data) else { return }
+        guard let model = files.read(files.active) else { return }
         vocabulary = model.vocabulary
         snippets = model.snippets
+        owner = model.owner
     }
 
     private func persist() {
-        let model = FileModel(vocabulary: vocabulary, snippets: snippets)
-        if let data = try? JSONEncoder().encode(model) { try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+        files.write(LibraryFiles.Model(vocabulary: vocabulary, snippets: snippets, owner: owner),
+                    to: files.active)
     }
 
     private func persistAndPush() {
         persist()
         Task { await sync() }
+    }
+}
+
+/// The library on disk: one active file, plus one set-aside file per account
+/// that has signed out of this phone.
+struct LibraryFiles {
+    struct Model: Codable {
+        var vocabulary: [VocabularyLibrary.Stored<VocabularyEntry>]
+        var snippets: [VocabularyLibrary.Stored<Snippet>]
+        var owner: String?
+    }
+
+    let directory: URL
+
+    var active: URL { directory.appendingPathComponent("library.json") }
+
+    /// Account IDs are UUIDs; anything else is reduced to letters, digits and
+    /// hyphens so an ID can never name a file outside this folder.
+    func aside(for owner: String) -> URL {
+        var safe = ""
+        for scalar in owner.unicodeScalars
+        where CharacterSet.alphanumerics.contains(scalar) || scalar == "-" {
+            safe.unicodeScalars.append(scalar)
+        }
+        return directory.appendingPathComponent("library-\(safe.isEmpty ? "unknown" : safe).json")
+    }
+
+    func read(_ url: URL) -> Model? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Model.self, from: data)
+    }
+
+    func write(_ model: Model, to url: URL) {
+        guard let data = try? JSONEncoder().encode(model) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    func remove(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
     }
 }
 

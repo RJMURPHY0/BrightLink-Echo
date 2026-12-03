@@ -429,6 +429,50 @@ class ParakeetTranscriber:
         # every later call takes the plain text path unchanged.
         self._ts_model = None
         self._ts_failed = False
+        # In-engine name bias (decode_boost.py): the reviewed terms in play
+        # and the matcher built from them on first use. Empty = off, and the
+        # decode is then exactly the one that shipped without it.
+        self._boost_terms: tuple = ()
+        self._booster = None
+        self._boost_installed = False
+
+    def set_boost_terms(self, terms) -> None:
+        """The human-reviewed names the decoder may lean towards (the user's
+        own vocabulary; never the CRM set, see decode_boost.py). Cheap to call
+        on every dictation: nothing is rebuilt unless the list changed."""
+        new = tuple(t.strip() for t in (terms or ()) if t and t.strip())
+        if new != self._boost_terms:
+            self._boost_terms = new
+            self._booster = None
+        if new:
+            self._install_boost()
+
+    def _install_boost(self) -> None:
+        """Hook the name bias into the loaded model, once, and only when there
+        are terms to lean towards: with the feature off the model's decode
+        step is never wrapped at all. Any failure leaves dictation as it was."""
+        if self._boost_installed or self._model is None:
+            return
+        self._boost_installed = True
+        try:
+            import decode_boost
+            if not decode_boost.install(self._model.asr, self._name_booster):
+                print("[ParakeetEngine] Name bias not available on this model "
+                      "build; dictation is unchanged.")
+        except Exception as e:
+            print(f"[ParakeetEngine] Name bias not installed ({e}); "
+                  f"dictation is unchanged.")
+
+    def _name_booster(self):
+        if not self._boost_terms:
+            return None
+        booster = self._booster
+        if booster is None:
+            import decode_boost
+            asr = self._model.asr
+            booster = self._booster = decode_boost.Booster(
+                asr._vocab, asr._blank_idx, self._boost_terms)
+        return booster
 
     @property
     def is_loaded(self) -> bool:
@@ -477,6 +521,9 @@ class ParakeetTranscriber:
                     sess_options=opts,
                 )
                 _shrink_arena_after_long_runs(self._model, ort)
+                self._boost_installed = False
+                if self._boost_terms:
+                    self._install_boost()
                 print("[ParakeetEngine] Model ready.")
                 self.last_load_error = ""
                 return True
@@ -824,11 +871,5 @@ class ParakeetTranscriber:
 
     @staticmethod
     def _resample(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-        if src_rate <= 0 or src_rate == dst_rate or audio.size == 0:
-            return audio.astype(np.float32, copy=False)
-        dst_len = max(1, int(round(len(audio) * float(dst_rate) / float(src_rate))))
-        src_x = np.linspace(0.0, 1.0, num=len(audio), endpoint=False)
-        dst_x = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
-        return np.interp(dst_x, src_x, audio.astype(np.float64, copy=False)).astype(
-            np.float32
-        )
+        from resample import resample
+        return resample(audio, src_rate, dst_rate)

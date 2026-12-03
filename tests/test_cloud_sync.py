@@ -150,6 +150,76 @@ class DefaultOffTests(TempHistory):
         log = _logger(sync=True, user=None)
         self.assertFalse(log.sync_active)
 
+    # A row is queued while Cloud Sync is on and sent later by the worker.
+    # The switch and the account are checked again when it is sent.
+
+    def _queued_row(self, log):
+        """Queue one dictation and one refinement the way the app does, with
+        the worker thread held back, and return what it would send."""
+        log._ensure_worker = lambda: None
+        log.log_transcription("queued words",
+                              created_at="2026-09-29T10:00:00+00:00")
+        log.log_refinement("queued words", "Queued words.", "replace")
+        rows = []
+        while not log._write_queue.empty():
+            rows.append(log._write_queue.get_nowait())
+        self.assertEqual(len(rows), 2)
+        return rows
+
+    def _with_client(self, log):
+        inserts = []
+
+        class _Table:
+            def insert(self, payload):
+                inserts.append(payload)
+                return self
+
+            def execute(self):
+                return None
+
+        log._get_client = lambda: types.SimpleNamespace(table=lambda _n: _Table())
+        return inserts
+
+    def test_a_queued_row_is_sent_while_sync_stays_on(self):
+        log = _logger(sync=True)
+        inserts = self._with_client(log)
+        for row in self._queued_row(log):
+            log._insert(row)
+        self.assertEqual([r["transcribed_text"] for r in inserts],
+                         ["queued words", "queued words"])
+
+    def test_a_queued_row_is_dropped_once_sync_is_switched_off(self):
+        log = _logger(sync=True)
+        inserts = self._with_client(log)
+        rows = self._queued_row(log)
+        log.set_sync_enabled(False)
+        for row in rows:
+            log._insert(row)
+        self.assertEqual(inserts, [])
+
+    def test_a_queued_row_never_goes_out_under_another_account(self):
+        log = _logger(sync=True, user="user-a")
+        inserts = self._with_client(log)
+        rows = self._queued_row(log)
+        for next_user in ("user-b", None):
+            log.set_user(next_user)
+            for row in rows:
+                log._insert(row)
+        self.assertEqual(inserts, [])
+        # Back on the account that dictated it: it is theirs to upload.
+        log.set_user("user-a")
+        log._insert(rows[0])
+        self.assertEqual(len(inserts), 1)
+
+    def test_a_row_queued_while_signed_out_is_not_sent_after_sign_in(self):
+        log = _logger(sync=True, user=None)
+        inserts = self._with_client(log)
+        rows = self._queued_row(log)
+        log.set_user("user-b")
+        for row in rows:
+            log._insert(row)
+        self.assertEqual(inserts, [])
+
     def test_app_hands_the_saved_choice_to_the_logger(self):
         src = open(os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "app.py"), encoding="utf-8").read()

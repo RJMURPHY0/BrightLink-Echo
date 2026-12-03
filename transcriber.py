@@ -46,6 +46,23 @@ def _detect_device() -> str:
     return _DEVICE_CACHE
 
 
+# Every install downloads the SAME fallback model: each is pinned to the commit
+# of its Hugging Face repo (read from the HF API on 2026-12-01), never the
+# repo's moving "main". A commit fixes the content hash of every file in it.
+_PINNED_REVISION = {
+    "tiny": "d90ca5fe260221311c53c58e660288d3deb8d356",
+    "tiny.en": "0d3d19a32d3338f10357c0889762bd8d64bbdeba",
+    "base": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+    "base.en": "3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+    "small": "536b0662742c02347bc0e980a01041f333bce120",
+    "small.en": "d1d751a5f8271d482d14ca55d9e2deeebbae577f",
+    "medium": "08e178d48790749d25932bbc082711ddcfdfbc4f",
+    "medium.en": "a29b04bd15381511a9af671baec01072039215e3",
+    "large-v3": "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+    "large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+}
+
+
 class Transcriber:
     VALID_MODELS = [
         "tiny",
@@ -124,13 +141,30 @@ class Transcriber:
             try:
                 from faster_whisper import WhisperModel  # lazy — called from daemon thread
                 print(f"[Transcriber] Loading '{self.model_size}'…")
-                self._model = WhisperModel(
-                    self.model_size,
+                options = dict(
                     device=self._device,
                     compute_type=self._compute_type,
                     cpu_threads=self._cpu_threads,
                     num_workers=self._num_workers,
                 )
+                try:
+                    self._model = WhisperModel(
+                        self.model_size, revision=_PINNED_REVISION[self.model_size],
+                        **options)
+                except Exception as first:
+                    # No route to the pinned build (offline, proxy): use a copy
+                    # already on this PC. Never a fresh unpinned download.
+                    print(f"[Transcriber] Pinned model not reachable ({first}); "
+                          f"using the copy already on this PC.")
+                    try:
+                        self._model = WhisperModel(
+                            self.model_size, local_files_only=True, **options)
+                    except Exception as second:
+                        # The first error is the real one when the cause was
+                        # never the network (a blocked DLL, memory): keep it.
+                        raise RuntimeError(
+                            f"{type(first).__name__}: {first}; local copy: "
+                            f"{type(second).__name__}: {second}") from second
                 print("[Transcriber] Model ready.")
                 self.last_load_error = ""
             except Exception as e:
@@ -351,13 +385,9 @@ class Transcriber:
         if src_rate == dst_rate:
             return audio.astype(np.float32, copy=False)
 
-        src_len = int(audio.shape[0])
-        dst_len = max(1, int(round(src_len * (float(dst_rate) / float(src_rate)))))
-        src_x = np.linspace(0.0, 1.0, num=src_len, endpoint=False, dtype=np.float64)
-        dst_x = np.linspace(0.0, 1.0, num=dst_len, endpoint=False, dtype=np.float64)
-        resampled = np.interp(dst_x, src_x, audio.astype(np.float64, copy=False))
+        from resample import resample
         print(f"[Transcriber] Resampled audio {src_rate} Hz -> {dst_rate} Hz")
-        return resampled.astype(np.float32, copy=False)
+        return resample(audio, src_rate, dst_rate)
 
     @property
     def is_loaded(self) -> bool:

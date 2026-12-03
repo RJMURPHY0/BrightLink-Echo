@@ -106,7 +106,11 @@ def window_family(window_class: str) -> str:
 
 
 # ── log tails ────────────────────────────────────────────────────────────────
-_USER_DIR = re.compile(r"(?i)([a-z]:\\users\\)[^\\/\s'\"]+")
+# A Windows profile folder in any spelling a log or an exception uses:
+# C:\Users\name, C:\\Users\\name (how Python shows a path inside str(OSError))
+# and C:/Users/name. The WHOLE folder name is masked, spaces included
+# ("Jane Smith"): it ends only at the next separator, a quote or the line end.
+_USER_DIR = re.compile(r"(?i)([a-z]:[\\/]+users[\\/]+)[^\\/'\"\r\n]+")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _DEVICE_LIST = re.compile(r"(input device\(s\):\s*)(\[.*\])\s*$")
 _QUOTED = re.compile(r"'([^'\n]*)'")
@@ -164,10 +168,30 @@ _DEVICE_LIST_KEYS = ("devices", "candidates")
 _LOG_KEYS = ("log_tail", "native_trace", "trace", "traceback")
 
 
+def _scrub_text(text: str) -> str:
+    """Any other text: user folders and emails removed."""
+    return _EMAIL.sub("<email>", _USER_DIR.sub(r"\1<user>", text))
+
+
+def _scrub_nested(value):
+    """Text inside nested dicts and lists scrubbed the same way. Keys and
+    values that are not text are returned as they are."""
+    if isinstance(value, str):
+        return _scrub_text(value)
+    if isinstance(value, dict):
+        return {k: _scrub_nested(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_nested(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_nested(v) for v in value)
+    return value
+
+
 def scrub_detail(detail):
     """A detail dict with device names as kinds and logs scrubbed. Only the
     top level holds device names (nested dicts such as the privacy-switch
-    state use "device" for something else and are left alone)."""
+    state use "device" for something else: they lose user folders and emails
+    and are otherwise left alone)."""
     if not isinstance(detail, dict):
         return detail
     out = dict(detail)
@@ -186,9 +210,10 @@ def scrub_detail(detail):
         if isinstance(out.get(k), str):
             out[k] = scrub_log_text(out[k])
     # Any other text (exception messages, paths) loses user folders and emails.
+    # Nested dicts and lists are searched too.
     for k, v in list(out.items()):
-        if isinstance(v, str) and k not in _LOG_KEYS:
-            out[k] = _EMAIL.sub("<email>", _USER_DIR.sub(r"\1<user>", v))
+        if not (isinstance(v, str) and k in _LOG_KEYS):
+            out[k] = _scrub_nested(v)
     return out
 
 

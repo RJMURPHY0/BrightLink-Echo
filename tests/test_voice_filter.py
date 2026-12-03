@@ -597,6 +597,34 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(set(data), {"model", "updated", "owner", "since",
                                          "seen", "vectors"})
 
+    def test_delete_that_cannot_remove_the_file_still_erases_the_voice(self):
+        # Antivirus or a sync client holds the file: the remove fails. The
+        # voiceprint must not be on disk, and must not come back on re-enable.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _profile(tmp)
+            p.mark_seen("a.wav")
+            path = os.path.join(tmp, "vp.json")
+            with mock.patch.object(vf.os, "remove", side_effect=PermissionError("held")):
+                self.assertTrue(p.delete(close=True), "an erased file is a kept promise")
+            with open(path, encoding="utf-8") as fh:
+                self.assertNotIn("vectors", fh.read())
+            again = vf.VoiceProfile(path)
+            self.assertFalse(again.ready)
+            self.assertEqual(again.count, 0)
+            self.assertFalse(os.path.exists(path), "the next load finishes the delete")
+
+    def test_delete_that_can_neither_erase_nor_remove_is_reported(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _profile(tmp)
+            p.mark_seen("a.wav")
+            p._log = lambda m: None
+            with mock.patch.object(vf.os, "remove", side_effect=PermissionError("held")), \
+                    mock.patch.object(vf.os, "replace", side_effect=PermissionError("held")):
+                self.assertFalse(p.delete(close=True))
+            self.assertIn("not deleted", p.last_error)
+
     def test_enrol_audio_needs_enough_speech(self):
         self.assertIsNone(vf.enrol_audio(_voice(1, U_AMP)))
         long = vf.enrol_audio(_voice(80, U_AMP))

@@ -1,10 +1,9 @@
-"""The two popup options shipped in v1.6.64.
+"""Popup options.
 
-1. show_pill_arrows — the ▴▾◂▸ nudge arrows on the recording pill become
-   optional. Hiding must never lose the saved position, and re-showing must
-   restore the exact negative-offset placement that puts each arrow on the
-   pill's box border (place_forget drops the geometry, so the specs are
-   captured at build time).
+1. The pill's ▴▾◂▸ arrows (and their show_pill_arrows toggle, v1.6.64) were
+   replaced by drag to move on 2026-12-01. The drop-slot overlay is built at
+   start-up, kept invisible and click-through, and follows the screenshot
+   setting like the pill does.
 2. hide_popup_in_screenshots — SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)
    on the popup's REAL top-level. winfo_id() is the CHILD window on Windows
    (the _top_hwnd gotcha): the affinity call on the child succeeds yet the
@@ -41,14 +40,16 @@ def _tk_root():
 
 
 class ConfigDefaultTests(unittest.TestCase):
-    def test_arrows_default_on_and_capture_hiding_default_off(self):
+    def test_capture_hiding_default_off(self):
         from config import Config
-        c = Config()
-        self.assertTrue(c.show_pill_arrows)
-        self.assertFalse(c.hide_popup_in_screenshots)
+        self.assertFalse(Config().hide_popup_in_screenshots)
+
+    def test_an_old_config_with_the_arrows_key_still_loads(self):
+        from config import Config
+        self.assertTrue(hasattr(Config(), "show_pill_arrows"))
 
 
-class PillArrowToggleTests(unittest.TestCase):
+class DragOverlayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = _tk_root()
@@ -63,29 +64,23 @@ class PillArrowToggleTests(unittest.TestCase):
         except Exception:
             pass
 
-    def _arrows(self):
+    def test_overlay_is_built_invisible_and_click_through(self):
+        ov = self.popup._drag_ov
+        self.assertIsNotNone(ov, "the drop-slot overlay is built at start-up")
+        win, _canvas, top = ov
+        self.assertEqual(0.0, float(win.attributes("-alpha")),
+                         "invisible until a drag starts")
+        style = ctypes.windll.user32.GetWindowLongW(top, -20)
+        self.assertTrue(style & 0x20, "WS_EX_TRANSPARENT: clicks go through it")
+        self.assertTrue(style & 0x08000000, "WS_EX_NOACTIVATE: never takes focus")
+
+    def test_the_pill_pieces_pick_it_up(self):
         p = self.popup
-        return (p._pos_up, p._pos_down, p._pos_left, p._pos_right)
-
-    def test_arrows_hide_and_restore_their_exact_placement(self):
-        before = [dict(c.place_info()) for c in self._arrows()]
-        self.assertTrue(all(before), "arrows should start placed")
-        self.popup.set_pill_arrows(False)
-        self.root.update()
-        for c in self._arrows():
-            self.assertFalse(c.place_info(), "arrow still placed while off")
-        self.popup.set_pill_arrows(True)
-        self.root.update()
-        for b, c in zip(before, self._arrows()):
-            a = dict(c.place_info())
-            for k in ("relx", "rely", "x", "y", "anchor"):
-                self.assertEqual(b.get(k), a.get(k),
-                                 f"placement key {k} not restored")
-
-    def test_the_flag_is_safe_before_initialize(self):
-        p2 = FloatingPopup()
-        p2.set_pill_arrows(False)       # no root, no arrows yet — must not raise
-        self.assertFalse(p2._arrows_visible)
+        for w in (p._status_frame, p._timer_lbl, p._wave_canvas, p._status_label):
+            self.assertTrue(w.bind("<ButtonPress-1>"), w)
+            self.assertEqual("fleur", str(w.cget("cursor")))
+        self.assertFalse(p._caption_text.bind("<ButtonPress-1>"),
+                         "the caption keeps its clicks for scrollback")
 
 
 class CaptureAffinityTests(unittest.TestCase):
@@ -129,23 +124,26 @@ class WiringTests(unittest.TestCase):
     def test_runtime_setting_keys_are_wired(self):
         import app as app_mod
         src = inspect.getsource(app_mod.WhisperFlowApp._apply_runtime_setting)
-        self.assertIn('"show_pill_arrows"', src)
         self.assertIn('"hide_popup_in_screenshots"', src)
-        self.assertIn("set_pill_arrows", src)
         self.assertIn("set_capture_hidden", src)
+        self.assertNotIn("set_pill_arrows", src)
 
-    def test_startup_pushes_both_flags_to_the_popup(self):
+    def test_startup_pushes_the_flag_to_the_popup(self):
         import app as app_mod
         src = inspect.getsource(app_mod.WhisperFlowApp.__init__)
-        self.assertIn("set_pill_arrows", src)
         self.assertIn("set_capture_hidden", src)
+        self.assertNotIn("set_pill_arrows", src)
 
-    def test_settings_ui_offers_both_toggles(self):
+    def test_settings_ui_has_no_arrows_toggle(self):
         import app_window
         with open(app_window.__file__, encoding="utf-8") as f:
             text = f.read()
-        self.assertIn('_toggle_card("show_pill_arrows"', text)
+        self.assertNotIn('_toggle_card("show_pill_arrows"', text)
         self.assertIn('_toggle_card("hide_popup_in_screenshots"', text)
+
+    def test_the_retired_key_no_longer_syncs(self):
+        from cloud_sync import SYNCED_SETTINGS
+        self.assertNotIn("show_pill_arrows", SYNCED_SETTINGS)
 
     def test_the_affinity_targets_the_real_toplevel_not_the_child(self):
         src = inspect.getsource(FloatingPopup._apply_capture_affinity)

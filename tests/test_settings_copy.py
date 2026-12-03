@@ -154,7 +154,7 @@ class SectionOrderTests(unittest.TestCase):
     def test_the_popup_cards_left_dictation(self):
         src = _settings_src()
         popup_at = src.index('_section("wand", "Popup")')
-        for key in ("show_popup", "show_pill_arrows", "badge_dismiss_on_key",
+        for key in ("show_popup", "badge_dismiss_on_key",
                     "hide_popup_in_screenshots"):
             with self.subTest(card=key):
                 self.assertGreater(

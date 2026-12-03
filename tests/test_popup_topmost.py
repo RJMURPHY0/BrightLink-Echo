@@ -23,6 +23,7 @@ import os
 import sys
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -178,65 +179,164 @@ class TopmostTests(unittest.TestCase):
         self.assertIn("_start_keep_on_top", src)
 
 
-class PositionNudgeTests(unittest.TestCase):
-    """The ▴▾ arrows on the pill lift/drop the fixed popup and the offset sticks."""
+class _Mon:
+    """Stand-in OverlayMonitor: 100% scale."""
+    def _ratio(self):
+        return 1.0, 1.0
 
-    def _popup(self, offset=30, align="centre"):
+
+class PositionDragTests(unittest.TestCase):
+    """The pill is moved by dragging it into a slot (Wispr Flow style); the
+    ▴▾◂▸ arrows it replaced are gone (2026-12-01)."""
+
+    WORK = (0, 0, 1920, 1040)
+
+    def _popup(self, offset=30, align="centre", height="low"):
         p = FloatingPopup.__new__(FloatingPopup)
         p._popup_offset = offset
         p._popup_align = align
+        p._popup_height = height
         p._status_cx = 0
         p._status_cy = 0
+        p._mode = "status"
+        p._drag = None
+        p._drag_ov = None
+        p._last_geometry = "x"
+        p._last_overlay = _Mon()
+        p._is_pill_root = lambda: True
+        p._get_monitor_workarea = lambda *a: self.WORK
         p._reposition = lambda *a, **k: p.__dict__.setdefault("_repos", []).append(True)
         p._settings_saver = lambda k, v: p.__dict__.setdefault("_saved", []).append((k, v))
         return p
 
-    def test_up_raises_the_offset_by_one_step(self):
-        p = self._popup(30)
-        FloatingPopup._nudge_position(p, +1)
-        self.assertEqual(30 + popup_mod._OFFSET_STEP, p._popup_offset)
+    def test_the_arrows_are_gone(self):
+        for name in ("_nudge_position", "_nudge_h_position", "set_pill_arrows",
+                     "_apply_arrow_visibility"):
+            self.assertFalse(hasattr(FloatingPopup, name), name)
 
-    def test_down_keeps_going_past_the_baseline(self):
-        # Offset 0 used to be the floor, which put the pill just above the
-        # taskbar and no lower — and that is exactly where a user who still
-        # wants it further down runs out of arrow. Below 0 it moves into the
-        # taskbar strip; _reposition clamps that against the monitor edge.
-        p = self._popup(popup_mod._OFFSET_STEP // 2)  # less than one step above 0
-        FloatingPopup._nudge_position(p, -1)
-        self.assertLess(p._popup_offset, 0,
-                        "▾ must keep moving the pill down past the baseline")
+    def test_eight_slots_and_none_in_the_middle_of_the_screen(self):
+        slots = popup_mod._DRAG_SLOTS
+        self.assertEqual(8, len(set(slots)))
+        self.assertNotIn(("centre", "medium"), slots,
+                         "a middle slot would sit over whatever is typed in")
+        self.assertIn(("centre", "low"), slots, "the default spot is a slot")
 
-    def test_down_floors_at_the_bounded_minimum(self):
-        # Bounded, because a pill parked entirely off the bottom edge would be
-        # unrecoverable without going into Settings.
-        p = self._popup(popup_mod._OFFSET_MIN)
-        FloatingPopup._nudge_position(p, -1)
-        self.assertEqual(popup_mod._OFFSET_MIN, p._popup_offset)
+    def test_each_slot_is_exactly_where_the_pill_lands(self):
+        p = self._popup(offset=-60, align="right", height="high")
+        p._drag = {}
+        rects = FloatingPopup._drag_slot_rects(p, (100, 100, 300, 140))
+        keys = FloatingPopup._drag_slot_keys(40)
+        self.assertEqual(keys, [k for k, _r in rects])
+        for (align, height, offset), (x0, y0, x1, y1) in rects:
+            q = self._popup(offset=offset, align=align, height=height)
+            want = FloatingPopup._place_xy(q, 200, 40, self.WORK, 0, 0,
+                                           False, True, 1.0)
+            self.assertEqual(want, (x0, y0), (align, height, offset))
+            self.assertEqual((200, 40), (x1 - x0, y1 - y0))
+        self.assertEqual(("right", "high", -60),
+                         (p._popup_align, p._popup_height, p._popup_offset),
+                         "working out the slots must not change the saved spot")
+
+    def test_the_bottom_row_sits_flush_on_the_taskbar_never_over_it(self):
+        p = self._popup()
+        p._drag = {}
+        rects = dict(FloatingPopup._drag_slot_rects(p, (0, 0, 200, 40)))
+        bottom = self.WORK[3]
+        for align in ("left", "centre", "right"):
+            y1 = rects[(align, "low", popup_mod._FLUSH_OFFSET)][3]
+            self.assertEqual(bottom, y1, f"{align} bottom slot meets the taskbar edge")
+
+    def test_bottom_centre_stacks_raised_slots_that_never_overlap(self):
+        keys = FloatingPopup._drag_slot_keys(40)
+        centre = [k for k in keys if k[:2] == ("centre", "low")]
+        self.assertEqual(popup_mod._DRAG_CENTRE_STACK, len(centre))
+        self.assertEqual(popup_mod._FLUSH_OFFSET, centre[0][2])
+        for lower, upper in zip(centre, centre[1:]):
+            self.assertGreaterEqual(upper[2] - lower[2], 40 + popup_mod._DRAG_STACK_GAP)
+        self.assertEqual(1, sum(1 for k in keys if k[:2] == ("left", "low")))
+
+    def test_the_nearest_slot_wins(self):
+        slots = [(("left", "low", -6), (0, 900, 200, 940)),
+                 (("right", "low", -6), (1700, 900, 1900, 940))]
+        self.assertEqual(("left", "low", -6),
+                         FloatingPopup._nearest_slot(slots, 300, 800))
+        self.assertEqual(("right", "low", -6),
+                         FloatingPopup._nearest_slot(slots, 1500, 1000))
+
+    def test_a_drop_moves_the_pill_and_saves_the_slot(self):
+        p = self._popup(offset=-60)
+        p._drag = {"active": True, "slot": ("left", "high", 8)}
+        FloatingPopup._drag_finish(p, drop=True)
+        self.assertIsNone(p._drag)
+        self.assertEqual(("left", "high", 8),
+                         (p._popup_align, p._popup_height, p._popup_offset))
+        self.assertEqual([True], p._repos, "the pill snaps the instant it drops")
+        self.assertEqual([("popup_align", "left"), ("popup_height", "high"),
+                          ("popup_offset", 8)],
+                         p._saved, "and the slot survives a restart")
+
+    def test_escape_puts_it_back_and_saves_nothing(self):
+        p = self._popup()
+        p._drag = {"active": True, "slot": ("left", "high", 8)}
+        with mock.patch.object(popup_mod, "_key_state",
+                               lambda vk: 0x8000 if vk == popup_mod._VK_ESCAPE else 0):
+            FloatingPopup._drag_tick(p)
+        self.assertIsNone(p._drag)
+        self.assertEqual(("centre", "low"), (p._popup_align, p._popup_height))
+        self.assertEqual([True], p._repos, "back where it was")
+        self.assertNotIn("_saved", p.__dict__)
+
+    def test_letting_go_drops_it_in_the_lit_slot(self):
+        p = self._popup()
+        p._drag = {"active": True, "slot": ("right", "medium", 8)}
+        p._primary_button_down = lambda: False
+        with mock.patch.object(popup_mod, "_key_state", lambda vk: 0):
+            FloatingPopup._drag_tick(p)
+        self.assertEqual(("right", "medium"), (p._popup_align, p._popup_height))
+
+    def test_a_click_that_never_moved_changes_nothing(self):
+        p = self._popup()
+        p._drag = {"active": False, "slot": None}
+        FloatingPopup._drag_finish(p, drop=True)
+        self.assertNotIn("_repos", p.__dict__)
+        self.assertNotIn("_saved", p.__dict__)
+
+    def test_the_pill_going_away_mid_drag_saves_nothing(self):
+        p = self._popup()
+        p._mode = "icon"
+        p._drag = {"active": True, "slot": ("left", "low", -6)}
+        FloatingPopup._drag_tick(p)
+        self.assertIsNone(p._drag)
+        self.assertNotIn("_saved", p.__dict__)
+        self.assertNotIn("_repos", p.__dict__, "the badge places itself")
+
+    def test_nothing_re_places_the_pill_while_it_is_dragged(self):
+        p = FloatingPopup.__new__(FloatingPopup)
+        p._drag = {"active": True}
+        p._pill_edit = None  # would raise if _reposition went past its guard
+        FloatingPopup._reposition(p, 1, 2)
+        src = inspect.getsource(FloatingPopup._watch_pinned_size)
+        self.assertIn("self._dragging()", src)
+
+    def test_hiding_or_swapping_windows_ends_a_drag(self):
+        self.assertIn("_drag_finish", inspect.getsource(FloatingPopup._do_hide))
+        self.assertIn("_drag_finish", inspect.getsource(FloatingPopup._use_window))
+
+    def test_the_drag_reads_real_pixels_not_tk_event_coordinates(self):
+        # Tk's event numbers are in the app's scaled space; the pill is not
+        # (the 150% screen trap in docs/decisions/popup-pill.md).
+        for fn in (FloatingPopup._drag_press, FloatingPopup._drag_tick):
+            src = inspect.getsource(fn)
+            self.assertNotIn("x_root", src)
+            self.assertNotIn("event.x", src)
+        self.assertIn("_RealPixels", inspect.getsource(FloatingPopup._cursor_real))
 
     def test_reposition_clamps_a_negative_offset_to_the_screen_not_the_work_area(self):
-        # Clamping a deliberately-negative offset to the work area would
-        # silently undo every press past 0 and the ▾ arrow would look broken.
+        # An older install may still carry a negative lift from the retired
+        # ▾ arrow; clamping it to the work area would undo it.
         src = inspect.getsource(FloatingPopup._place_xy)
         self.assertIn("_monitor_bottom", src)
         self.assertIn("self._popup_offset < 0", src)
-
-    def test_up_is_clamped_to_the_max(self):
-        p = self._popup(popup_mod._OFFSET_MAX)
-        FloatingPopup._nudge_position(p, +1)
-        self.assertEqual(popup_mod._OFFSET_MAX, p._popup_offset)
-
-    def test_a_nudge_repositions_live_and_persists(self):
-        p = self._popup(30)
-        FloatingPopup._nudge_position(p, +1)
-        self.assertEqual([True], p._repos, "the pill moves the instant you click")
-        self.assertEqual([("popup_offset", 30 + popup_mod._OFFSET_STEP)], p._saved,
-                         "and the new offset is saved so it survives a restart")
-
-    def test_a_no_op_nudge_neither_moves_nor_saves(self):
-        p = self._popup(popup_mod._OFFSET_MAX)   # already at the ceiling
-        FloatingPopup._nudge_position(p, +1)
-        self.assertNotIn("_repos", p.__dict__)
-        self.assertNotIn("_saved", p.__dict__)
 
     def test_set_popup_offset_clamps_a_stray_value(self):
         p = FloatingPopup.__new__(FloatingPopup)
@@ -246,36 +346,13 @@ class PositionNudgeTests(unittest.TestCase):
         self.assertEqual(popup_mod._OFFSET_MIN, p._popup_offset,
                          "a corrupt value must not park the pill off-screen")
         FloatingPopup.set_popup_offset(p, -5)
-        self.assertEqual(-5, p._popup_offset,
-                         "a small negative offset is a real user choice, "
-                         "not a stray value to be coerced to 0")
+        self.assertEqual(-5, p._popup_offset)
         FloatingPopup.set_popup_offset(p, "nonsense")
         self.assertEqual(popup_mod._POPUP_OFFSET_DEFAULT, p._popup_offset)
 
     def test_reposition_lifts_the_fixed_popup_by_the_offset(self):
-        # The offset is what clears the pill off the taskbar; it must be applied
-        # to the fixed y (and the on-screen clamp below still protects the edge).
         src = inspect.getsource(FloatingPopup._place_xy)
         self.assertIn("y -= round(self._popup_offset * py)", src)
-
-    # ── Horizontal ◂ ▸ arrows ──────────────────────────────────────────────
-    def test_left_steps_toward_the_left_and_persists(self):
-        p = self._popup(align="centre")
-        FloatingPopup._nudge_h_position(p, -1)
-        self.assertEqual("left", p._popup_align)
-        self.assertEqual([True], p._repos)
-        self.assertEqual([("popup_align", "left")], p._saved)
-
-    def test_right_steps_toward_the_right(self):
-        p = self._popup(align="centre")
-        FloatingPopup._nudge_h_position(p, +1)
-        self.assertEqual("right", p._popup_align)
-
-    def test_alignment_stops_at_the_ends(self):
-        p = self._popup(align="left")
-        FloatingPopup._nudge_h_position(p, -1)          # already leftmost
-        self.assertEqual("left", p._popup_align)
-        self.assertNotIn("_saved", p.__dict__, "a hard stop saves nothing")
 
     def test_set_popup_align_rejects_a_stray_value(self):
         p = FloatingPopup.__new__(FloatingPopup)

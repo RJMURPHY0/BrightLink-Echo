@@ -49,6 +49,33 @@ from speaker_embed import MODEL_TAG, SAMPLE_RATE, SpeakerEmbedder
 
 PROFILE_FILE = "voice_profile.json"
 
+
+def forget_file(path: str) -> str:
+    """Erase a voiceprint file for good. "" when no voiceprint can be left on
+    disk, else why one might be. The vectors are overwritten before the
+    remove, so a file Windows will not let go of (antivirus, a sync client)
+    holds nothing and cannot come back when the feature is switched on again."""
+    tmp = path + ".tmp"
+    erased = not os.path.exists(path)
+    if not erased:
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"forgotten": True}, fh)
+            os.replace(tmp, path)
+            erased = True
+        except Exception:
+            pass  # the remove below is the second way; both failing is reported
+    err = ""
+    for p, holds_voice in ((path, not erased), (tmp, True)):
+        if not os.path.exists(p):
+            continue
+        try:
+            os.remove(p)
+        except Exception as e:
+            if holds_voice:
+                err = err or f"voice profile not deleted: {e}"
+    return err
+
 # TitaNet judges 3 s windows reliably (bench: user 0.63, others about 0);
 # 1.5 s windows overlapped badly.
 WIN_S = 3.0
@@ -113,6 +140,9 @@ class VoiceProfile:
         try:
             with open(self._path, encoding="utf-8") as fh:
                 data = json.load(fh)
+            if data.get("forgotten"):
+                forget_file(self._path)  # a delete that could not finish: retry
+                return
             if data.get("model") != MODEL_TAG:
                 return  # another model's voiceprint is not comparable
             self._vectors = [np.asarray(v, dtype=np.float32)
@@ -160,16 +190,10 @@ class VoiceProfile:
             self.seen = []
             self.owner = ""
             self.since = 0.0
-            ok = True
-            for path in (self._path, self._path + ".tmp"):
-                try:
-                    os.remove(path)
-                except FileNotFoundError:
-                    pass
-                except Exception as e:
-                    ok = False
-                    self._error(f"voice profile not deleted: {e}")
-            return ok
+            err = forget_file(self._path)
+            if err:
+                self._error(err)
+            return not err
 
     def _recompute(self) -> None:
         if len(self._vectors) < MIN_ENROLL:

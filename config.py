@@ -18,6 +18,42 @@ from dataclasses import dataclass, field, asdict
 from typing import Optional
 
 
+# AI keys a person types in are sealed on disk with Windows DPAPI (as the
+# session is), so config.json never holds a readable key.
+_SEALED_FIELDS = ("anthropic_api_key", "openrouter_api_key")
+_SEAL_TAG = "dpapi:"
+
+
+def _seal(value: str) -> str:
+    """The on-disk form of a key. "" when it cannot be sealed: a key is
+    re-entered rather than ever written in plain text."""
+    if not value:
+        return ""
+    try:
+        import base64
+        from auth import _dpapi_encrypt
+        return _SEAL_TAG + base64.b64encode(_dpapi_encrypt(value.encode())).decode()
+    except Exception as e:
+        print(f"[Config] Could not protect a saved AI key, it is not stored "
+              f"and will need entering again: {e}")
+        return ""
+
+
+def _unseal(value) -> str:
+    """A key as the app uses it. A value sealed by another Windows account or
+    PC cannot be opened: it reads as empty, never as garbage."""
+    if not isinstance(value, str) or not value.startswith(_SEAL_TAG):
+        return value
+    try:
+        import base64
+        from auth import _dpapi_decrypt
+        return _dpapi_decrypt(base64.b64decode(value[len(_SEAL_TAG):])).decode()
+    except Exception as e:
+        print(f"[Config] A saved AI key could not be opened on this account, "
+              f"enter it again in Settings: {e}")
+        return ""
+
+
 def get_config_path() -> str:
     """Return the writable config path (next to .exe when frozen, next to script otherwise)."""
     if getattr(sys, "frozen", False):
@@ -164,6 +200,10 @@ class Config:
     openrouter_model: str = "anthropic/claude-haiku-5.5"  # OpenRouter model for refinement/context-fix
     warm_mic: bool = True  # Keep mic stream open with ~1.5s pre-roll: instant start, first syllable never lost
     auto_update: bool = True  # Silently download new releases and install them when the app is idle
+    # In-engine name bias (decode_boost.py): the engine leans towards the
+    # user's own vocabulary while it listens. Off until the accuracy bench
+    # proves it on real speech; see docs/decisions/accuracy-vocabulary.md.
+    name_boost: bool = False
     use_parakeet: bool = True  # Parakeet TDT engine (near-instant, high accuracy, English) with whisper fallback
     noise_gate: bool = True  # Silero VAD gate on the Parakeet engine — background noise never reaches the model (whisper path has its own)
     voice_isolation: bool = False  # Off by default: a voiceprint is biometric data (UK GDPR special category), so each person switches it on themselves. Settings > Microphone > Voice Isolation: learns the user's voice from their own saved dictations (voiceprint kept on this PC only) and cuts out stretches that are clearly someone else talking. Off = the speech path exactly as before, and the voiceprint is deleted (voice_filter.py)
@@ -184,9 +224,9 @@ class Config:
     ai_accuracy_check: bool = AI_ACCURACY_CHECK_DEFAULT  # Background AI context-fix of each dictation (needs an AI account or key); off = dictated text is never sent to the AI service unless you ask for a refine
     show_popup: bool = True  # Show the cursor-icon popup (Insert/Replace/Upgrade) after each dictation; off = text is injected silently with no popup
     popup_height: str = "low"  # Vertical position of the popup: "low" (near the taskbar, default — out of the way of chatbot input boxes), "medium" (mid-screen), or "high" (near the top, above a chatbot window)
-    popup_offset: int = POPUP_OFFSET_DEFAULT  # Fine-nudge (logical px, scaled with the display) that lifts the fixed popup ABOVE its popup_height baseline, so the pill clears the taskbar by default; the ▴▾ arrows on the recording pill adjust it live and it sticks. 0 = hug the baseline, NEGATIVE = pushed down into the taskbar strip (clamped to the monitor edge, not the work area)
+    popup_offset: int = POPUP_OFFSET_DEFAULT  # Fine-nudge (logical px, scaled with the display) that lifts the fixed popup ABOVE its popup_height baseline, so the pill clears the taskbar by default; each drag-and-drop slot sets its own (the bottom row is flush, -6). 0 = hug the baseline, NEGATIVE = pushed down into the taskbar strip (clamped to the monitor edge, not the work area)
     popup_align: str = "centre"  # Horizontal placement of the fixed popup: "left" | "centre" (default) | "right"; the ◂ ▸ arrows on the recording pill move it and it sticks. This shipped default is the first-install position for every user
-    show_pill_arrows: bool = True  # Show the ▴▾◂▸ nudge arrows on the recording pill; off = clean pill (the saved position still applies)
+    show_pill_arrows: bool = True  # RETIRED (v1.8.61): the pill is moved by dragging and has no arrows. Kept so older config.json files still load; nothing reads it
     badge_dismiss_on_key: bool = True  # The post-dictation ✓ badge disappears the moment you press any key (modifiers and auto-repeat excluded); off = it stays until its timeout, the ✕, or you switch app
     hide_popup_in_screenshots: bool = False  # Exclude the pill/badge/refine panel from screenshots and screen recordings (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE; needs Win10 2004+, silently stays visible on older builds)
     impact_range: str = "all"  # "Your impact" window (dropdown scopes ALL three cards + words): see IMPACT_RANGES, or a custom span. Default 'all' = lifetime, the impressive first-impression figure
@@ -240,6 +280,12 @@ class Config:
         # live Thread into config.json.
         self._save_state_lock = threading.Lock()
         self._save_condition = threading.Condition(self._save_state_lock)
+        # Sealed AI keys: field -> (key in use, its sealed form on disk), so a
+        # save that did not change the key writes the same sealed text back;
+        # and field -> a sealed value this account could not open, which is
+        # kept on disk as it is rather than wiped by an unrelated save.
+        self._sealed_disk: dict = {}
+        self._unopened: dict = {}
         self._save_io_lock = threading.Lock()
         self._save_pending = None
         self._save_pending_at = 0.0
@@ -257,6 +303,21 @@ class Config:
         data = asdict(self)
         data.pop("_config_path", None)
         data.pop("_load_warning", None)
+        for key in _SEALED_FIELDS:
+            plain = data.get(key) or ""
+            known = self._sealed_disk.get(key)
+            if not plain:
+                data[key] = self._unopened.get(key, "")
+            elif plain.startswith(_SEAL_TAG):
+                data[key] = plain          # already sealed: never seal twice
+            elif known and known[0] == plain:
+                data[key] = known[1]
+            else:
+                sealed = _seal(plain)
+                if sealed:
+                    self._sealed_disk[key] = (plain, sealed)
+                    self._unopened.pop(key, None)
+                data[key] = sealed
         return data, self._config_path or get_config_path()
 
     def _write_snapshot(self, sequence: int, data: dict, path: str) -> None:
@@ -474,6 +535,28 @@ class Config:
             # Create default config file
             config.save()
             print(f"[Config] Created default config at {path}")
+
+        # Hardening: a sealed AI key is opened for use, and one saved in plain
+        # text by an older version is sealed on this first load. Before every
+        # migration below, so none of their saves sees a still-sealed value.
+        plain = []
+        for key in _SEALED_FIELDS:
+            raw = getattr(config, key, "") or ""
+            if isinstance(raw, str) and raw.startswith(_SEAL_TAG):
+                opened = _unseal(raw)
+                if opened:
+                    config._sealed_disk[key] = (opened, raw)
+                else:
+                    config._unopened[key] = raw
+                setattr(config, key, opened)
+            elif raw:
+                plain.append(key)
+        if plain:
+            try:
+                config.save()
+                print("[Config] Sealed a saved AI key that was stored in plain text.")
+            except Exception as e:
+                print(f"[Config] Could not seal the saved AI key: {e}")
 
         # One-time migration: repoint installs still on a legacy Supabase project at
         # the shared FTC backend so the FTC Contacts login works here too. The stale

@@ -459,34 +459,48 @@ _SWP_NOOWNERZORDER = 0x0200
 # covered is never something the user sees for long, slow enough to be free.
 _ONTOP_INTERVAL_MS = 500
 
-# Fine vertical nudge for the fixed popup. The pill sits _POPUP_OFFSET_DEFAULT px
+# Fine vertical lift for the fixed popup. The pill sits _POPUP_OFFSET_DEFAULT px
 # ABOVE its popup_height baseline out of the box, so it clears the (centred)
-# taskbar icons instead of hugging them; the ▴▾ arrows on the pill move it by
-# _OFFSET_STEP per click and the result is saved. Clamped to _OFFSET_MAX so it
-# can never be parked off the top of the work-area.
+# taskbar icons instead of hugging them. Each drop slot (drag to move, below)
+# carries its own lift: the bottom row sits flush (_FLUSH_OFFSET). Older installs may carry a value the
+# retired ▴▾ arrows saved: still honoured, clamped to _OFFSET_MIN.._OFFSET_MAX
+# so it can never park the pill off-screen. A negative value sits the pill in
+# the taskbar strip; _place_xy clamps those against the monitor's full rect.
 _POPUP_OFFSET_DEFAULT = 8   # logical px, scaled to the display; = config.POPUP_OFFSET_DEFAULT
-_OFFSET_STEP          = 18
 _OFFSET_MAX           = 400
-# ▾ can now go BELOW the tier baseline (negative offset), because offset 0 was a
-# floor the user hit while still wanting the pill lower — the "low" baseline
-# sits just above the taskbar, so 0 is as far down as the work area goes. A
-# negative offset deliberately moves the pill into the taskbar strip, and
-# _reposition clamps those against the monitor's FULL rect rather than its work
-# area so it can still never leave the screen. Bounded, because a pill parked
-# entirely off the bottom edge would be unrecoverable without Settings.
 _OFFSET_MIN           = -120
 
-# Horizontal placement of the fixed popup. The ◂ ▸ arrows step through these in
-# order; each end is a hard stop. "centre" is the shipped default.
+# Horizontal placement of the fixed popup. "centre" is the shipped default.
 _ALIGN_ORDER = ("left", "centre", "right")
 
-# Status-pill padding = the gutter the position arrows live in. Kept at the
-# ORIGINAL pill values (14/10) so the box is exactly the size it always was; the
-# arrows are small enough to sit in these gutters with a hair of gap to the
-# content. NB tk place() coordinates on a PADDED frame are measured from the
-# INNER (padded) corner, so the arrows are placed at NEGATIVE offsets
-# (-_STATUS_PAD_*) to reach the real box edge; placing them at 0 would pin them
-# to the content edge, which is the whole overlap bug.
+# Drag to move (replaced the ▴▾◂▸ arrows, Ryan 2026-12-01, modelled on Wispr
+# Flow's Flow Bar). Pressing the pill and moving past _DRAG_THRESHOLD logical
+# px picks it up: it follows the pointer and a dimmed overlay shows the slots
+# it can be dropped in, the nearest one lit orange. Release drops it in that
+# slot (popup_align + popup_height + popup_offset, saved); Escape puts it back.
+# There is no middle-of-screen slot: the pill would sit over whatever is being
+# typed in. The bottom row sits flush on the taskbar's top edge, never over
+# it, and bottom-centre has _DRAG_CENTRE_STACK slots stacked above it so the
+# pill can be lifted clear of an AI chat's input box (Ryan, 2026-12-01).
+_DRAG_THRESHOLD = 5          # logical px before a press becomes a drag
+_DRAG_POLL_MS = 15           # pointer / button / Escape poll while dragging
+_DRAG_SLOTS = (
+    ("left", "high"), ("centre", "high"), ("right", "high"),
+    ("left", "medium"), ("right", "medium"),
+    ("left", "low"), ("centre", "low"), ("right", "low"),
+)
+# Cancels the 6 logical px gap _place_xy leaves under a "low" pill, so the
+# pill's bottom edge meets the taskbar's top edge exactly.
+_FLUSH_OFFSET = -6
+_DRAG_CENTRE_STACK = 3       # bottom-centre slots: flush, raised, raised more
+_DRAG_STACK_GAP = 10         # logical px between stacked slots
+_DRAG_OVERLAY_ALPHA = 0.5    # the dim over the screen while dragging
+_DRAG_HINT = "Drop to move. Esc to cancel."
+_VK_LBUTTON, _VK_RBUTTON, _VK_ESCAPE = 0x01, 0x02, 0x1B
+_SM_SWAPBUTTON = 23
+
+# Status-pill padding. Kept at the ORIGINAL pill values (14/10) so the box is
+# exactly the size it always was (it once also held the position arrows).
 _STATUS_PAD_X = 14
 _STATUS_PAD_Y = 10
 
@@ -787,12 +801,13 @@ class FloatingPopup:
         self._refine_prompt_spoken: bool = False
         self._popup_hwnd: int = 0
         self._popup_height: str = "low"  # "low" | "medium" | "high" — vertical placement of the fixed popup
-        self._popup_offset: int = _POPUP_OFFSET_DEFAULT  # px lifted above the popup_height baseline (set live by the pill's ▴▾ arrows)
-        self._popup_align: str = "centre"  # "left" | "centre" | "right" — horizontal placement (set live by the pill's ◂ ▸ arrows)
-        self._arrows_visible: bool = True   # show the ▴▾◂▸ nudge arrows on the pill (config.show_pill_arrows)
+        self._popup_offset: int = _POPUP_OFFSET_DEFAULT  # px lifted above the popup_height baseline (reset to default when the pill is dropped in a slot)
+        self._popup_align: str = "centre"  # "left" | "centre" | "right": horizontal placement (set by dragging the pill)
+        self._drag: Optional[dict] = None   # live drag-to-move state (see _drag_press)
+        self._drag_ov = None                # (toplevel, canvas, top hwnd) of the drop-slot overlay
         self._dismiss_on_key: bool = True   # the ✓ badge gets out of the way on any keypress (config.badge_dismiss_on_key)
         self._capture_hidden: bool = False  # exclude the popup from screenshots/recordings (config.hide_popup_in_screenshots)
-        self._settings_saver = None  # fn(key, value) — persists a nudged position back to config
+        self._settings_saver = None  # fn(key, value): persists a dragged position back to config
         self._upgrading: bool = False
         self._upgrade_result: Optional[str] = None
 
@@ -862,30 +877,6 @@ class FloatingPopup:
         change under a badge the user is currently looking at."""
         self._dismiss_on_key = bool(value)
 
-    def set_pill_arrows(self, value) -> None:
-        """Show or hide the ▴▾◂▸ nudge arrows on the recording pill. Safe to
-        call before initialize() — the flag is applied when the arrows are
-        built, and live afterwards. Hiding never loses the saved position."""
-        self._arrows_visible = bool(value)
-        self._apply_arrow_visibility()
-
-    def _apply_arrow_visibility(self) -> None:
-        """place/place_forget the four arrow canvases per the flag. The place
-        specs are captured at build time, so a re-show restores the exact
-        negative-offset placement that puts each arrow on the box border."""
-        specs = getattr(self, "_arrow_place_specs", None)
-        if not specs:
-            return          # arrows not built yet (pre-initialize)
-        with self._pill_edit():
-            for canvas, spec in specs:
-                try:
-                    if self._arrows_visible:
-                        canvas.place(**spec)
-                    else:
-                        canvas.place_forget()
-                except tk.TclError:
-                    pass
-
     def set_capture_hidden(self, value) -> None:
         """Exclude (or re-include) the popup in screenshots and screen
         recordings. Safe to call before initialize() — applied on creation."""
@@ -905,6 +896,9 @@ class FloatingPopup:
             WDA_NONE, WDA_EXCLUDEFROMCAPTURE = 0x0, 0x11
             wins = getattr(self, "_windows", None) or {}
             children = [h for _w, h in wins.values()] or [self._popup_hwnd]
+            ov = getattr(self, "_drag_ov", None)
+            if ov is not None:
+                children.append(ov[2])
             for child in children:
                 hw = (ctypes.windll.user32.GetAncestor(child, 2) or child
                       if child else 0)
@@ -917,8 +911,8 @@ class FloatingPopup:
             pass
 
     def set_settings_saver(self, fn) -> None:
-        """Register a callback fn(key, value) that persists a nudged position
-        back to config — called whenever the ▴▾ ◂ ▸ arrows move the pill."""
+        """Register a callback fn(key, value) that persists the pill's position
+        back to config. Called when the pill is dragged into a new slot."""
         self._settings_saver = fn
 
     def set_voice_prompt_callback(self, fn) -> None:
@@ -1170,6 +1164,13 @@ class FloatingPopup:
         self._popup_top_hwnd = 0
         self._build_icon_frame()
         self._build_refinement_frame()
+        self._main_root = main_root
+        try:
+            self._build_drag_overlay(main_root)
+        except Exception as exc:
+            # The pill still drags and drops without it, just with no slots shown.
+            self._drag_ov = None
+            pos_log(f"drag overlay build failed: {exc!r}")
 
         # Screenshot exclusion may have been requested before the windows
         # existed (config is pushed at startup) — apply it now that they do.
@@ -1238,6 +1239,8 @@ class FloatingPopup:
         win, hwnd = wins[name]
         if win is self.root:
             return
+        # Swapping the pill for the badge or panel ends any drag in progress.
+        self._drag_finish(drop=False, restore=False)
         try:
             self.root.withdraw()
         except tk.TclError:
@@ -1583,9 +1586,8 @@ class FloatingPopup:
     # ── Status frame (recording / transcribing pill) ───────────────────────────
 
     def _build_status_frame(self) -> None:
-        # The padding is the gutter the position arrows live in: it holds the
-        # content (timer, waveform, label) well inside the box so the arrows can
-        # sit hard against the border, clear of everything. See _STATUS_PAD_*.
+        # The padding keeps the content (timer, waveform, label) inside the box
+        # at the pill's original size. See _STATUS_PAD_*.
         f = tk.Frame(self.root, bg=CP["bg"],
                      padx=_STATUS_PAD_X, pady=_STATUS_PAD_Y)
         self._status_frame = f
@@ -1687,91 +1689,367 @@ class FloatingPopup:
             add="+",
         )
 
-        # ── Position nudge arrows ───────────────────────────────────────────
-        # Four small triangles drawn on tiny canvases, pinned FLUSH to the four
-        # edges and sitting in the 18px gutters — so they never touch the timer,
-        # waveform or label. The rule: arrows only ever live on the edges. ▲ top
-        # / ▼ bottom move the pill up / down, ◀ / ▶ at the far sides move it left
-        # / right. Canvas (not a Label) gives an exact small size — a Label's
-        # font line-height made the glyph big enough to crowd the waveform. Each
-        # nudge is saved so it sticks; they ride the status frame (placed), so
-        # they appear and vanish with the pill. WS_EX_NOACTIVATE lets the pill
-        # take the click without stealing focus, so they work mid-dictation.
-        def _tri(w_, h_, pts):
-            c = tk.Canvas(f, width=w_, height=h_, bg=CP["bg"],
-                          highlightthickness=0, bd=0, cursor="hand2")
-            c.create_polygon(pts, fill=CP["subtext"], outline="", tags="tri")
-            return c
-        # Each triangle's tip reaches 1px from the canvas edge, and every canvas
-        # is pinned flush to its pill edge, so the arrows hug the very edges with
-        # only a hair of gap — and the wide gutters keep them off the content.
-        self._pos_up    = _tri(16, 6, (3, 5, 13, 5, 8, 1))
-        self._pos_down  = _tri(16, 6, (3, 1, 13, 1, 8, 5))
-        self._pos_left  = _tri(6, 16, (5, 3, 5, 13, 1, 8))
-        self._pos_right = _tri(6, 16, (1, 3, 1, 13, 5, 8))
-        # Negative offsets cancel the frame padding so each arrow lands on the
-        # real box border (tip ~1px off the edge), NOT the padded content edge.
-        # Specs are kept so the show_pill_arrows toggle can re-place them
-        # exactly after a hide (place_forget drops the geometry).
-        self._arrow_place_specs = (
-            (self._pos_up,    dict(relx=0.5, y=-_STATUS_PAD_Y, anchor="n")),
-            (self._pos_down,  dict(relx=0.5, rely=1.0, y=_STATUS_PAD_Y,
-                                   anchor="s")),
-            (self._pos_left,  dict(x=-_STATUS_PAD_X, rely=0.5, anchor="w")),
-            (self._pos_right, dict(relx=1.0, x=_STATUS_PAD_X, rely=0.5,
-                                   anchor="e")),
-        )
-        self._apply_arrow_visibility()
-        for _c, _fn in ((self._pos_up,    lambda: self._nudge_position(+1)),
-                        (self._pos_down,  lambda: self._nudge_position(-1)),
-                        (self._pos_left,  lambda: self._nudge_h_position(-1)),
-                        (self._pos_right, lambda: self._nudge_h_position(+1))):
-            _c.bind("<Button-1>", lambda _e, fn=_fn: fn())
-            _c.bind("<Enter>", lambda _e, c=_c: c.itemconfigure("tri", fill=CP["text"]))
-            _c.bind("<Leave>", lambda _e, c=_c: c.itemconfigure("tri", fill=CP["subtext"]))
+        # ── Drag to move ─────────────────────────────────────────────────────────────
+        # Every piece of the pill picks it up, except the caption text and its
+        # scrollbar, which keep their clicks for scrollback. The four-way
+        # cursor says it can be moved. WS_EX_NOACTIVATE lets the pill take the
+        # press without taking focus from the app being dictated into.
+        for w in (f, row, self._timer_lbl, self._wave_canvas,
+                  self._status_label, self._caption_wrap):
+            w.bind("<ButtonPress-1>", self._drag_press, add="+")
+            w.bind("<ButtonRelease-1>", self._drag_release, add="+")
+            try:
+                w.configure(cursor="fleur")
+            except tk.TclError:
+                pass
 
         # Recording start time (for timer)
         self._rec_start: Optional[float] = None
 
-    def _nudge_position(self, direction: int):
-        """Move the fixed popup up (+1) or down (-1) by one step and remember it.
+    # ── Drag to move (see _DRAG_*) ──────────────────────────────────────────────
+    # Pointer, button and window maths is all real pixels read through Win32
+    # inside _RealPixels, never Tk's event coordinates: the app is DPI-unaware
+    # and the pill is not, so Tk's numbers are in the wrong space on a scaled
+    # screen (docs/decisions/popup-pill.md). The drag is driven by a short poll
+    # rather than Tk motion events for the same reason, and so a release
+    # outside the pill is never missed.
 
-        Down no longer stops at the tier baseline: offset 0 puts the pill just
-        above the taskbar, and that was a floor users hit while still wanting it
-        lower. Below 0 the pill moves down into the taskbar strip, clamped by
-        _reposition against the monitor's full rect so it stays on screen.
-        Repositions live and persists via the settings saver."""
-        new = max(_OFFSET_MIN,
-                  min(self._popup_offset + direction * _OFFSET_STEP, _OFFSET_MAX))
-        if new != self._popup_offset:
-            self._popup_offset = new
-            self._commit_position("popup_offset", new)
-        return "break"
-
-    def _nudge_h_position(self, direction: int):
-        """Move the fixed popup left (-1) or right (+1) one place through
-        left/centre/right and remember it. Each end is a hard stop."""
+    @staticmethod
+    def _cursor_real() -> Optional[tuple]:
+        """The pointer in real pixels, or None."""
+        pt = _POINT()
         try:
-            i = _ALIGN_ORDER.index(self._popup_align)
-        except ValueError:
-            i = 1
-        j = max(0, min(i + direction, len(_ALIGN_ORDER) - 1))
-        if j != i:
-            self._popup_align = _ALIGN_ORDER[j]
-            self._commit_position("popup_align", _ALIGN_ORDER[j])
-        return "break"
-
-    def _commit_position(self, key: str, value) -> None:
-        """Reposition the pill live and persist the new placement to config."""
-        try:
-            self._reposition(self._status_cx, self._status_cy)
+            with _RealPixels():
+                ok = _monitor_user32().GetCursorPos(ctypes.byref(pt))
         except Exception:
+            return None
+        return (pt.x, pt.y) if ok else None
+
+    @staticmethod
+    def _primary_button_down() -> bool:
+        """The button Tk calls Button-1 is still held. GetAsyncKeyState reads
+        the PHYSICAL buttons, so with swapped buttons that is VK_RBUTTON."""
+        try:
+            swapped = bool(ctypes.windll.user32.GetSystemMetrics(_SM_SWAPBUTTON))
+        except Exception:
+            swapped = False
+        return bool(_key_state(_VK_RBUTTON if swapped else _VK_LBUTTON) & 0x8000)
+
+    def _dragging(self) -> bool:
+        """True while the pill has been picked up (past the threshold)."""
+        d = getattr(self, "_drag", None)
+        return bool(d and d.get("active"))
+
+    def _drag_press(self, _event=None):
+        """Pointer down on the pill: arm a drag. Nothing moves until the
+        pointer travels _DRAG_THRESHOLD, so a plain click stays a click."""
+        if self._mode != "status" or not self._is_pill_root():
+            return None
+        if getattr(self, "_drag", None) is not None:
+            return "break"
+        cur = self._cursor_real()
+        top = self._popup_root_hwnd()
+        rect = real_window_rect(top) if top else None
+        if cur is None or rect is None:
+            pos_log(f"drag press ignored cursor={cur} rect={rect}")
+            return None
+        _px, py = self._gap_scale(True, getattr(self, "_last_overlay", None))
+        self._drag = {"start": cur, "rect": rect, "top": top, "active": False,
+                      "threshold": max(2, round(_DRAG_THRESHOLD * py)),
+                      "slots": [], "slot": None, "items": {}}
+        self._drag_schedule()
+        return "break"
+
+    def _drag_release(self, _event=None):
+        if getattr(self, "_drag", None) is not None:
+            self._drag_finish(drop=True)
+        return "break"
+
+    def _drag_schedule(self) -> None:
+        try:
+            self.root.after(_DRAG_POLL_MS, self._drag_tick)
+        except tk.TclError:
+            self._drag = None
+
+    def _drag_tick(self) -> None:
+        d = getattr(self, "_drag", None)
+        if d is None:
+            return
+        if self._mode != "status" or not self._is_pill_root():
+            self._drag_finish(drop=False, restore=False)
+            return
+        if _key_state(_VK_ESCAPE) & 0x8000:
+            self._drag_finish(drop=False)
+            return
+        if not self._primary_button_down():
+            self._drag_finish(drop=True)
+            return
+        cur = self._cursor_real()
+        if cur is not None:
+            dx, dy = cur[0] - d["start"][0], cur[1] - d["start"][1]
+            if not d["active"] and max(abs(dx), abs(dy)) >= d["threshold"]:
+                if not self._drag_begin():
+                    self._drag_finish(drop=False)
+                    return
+            if d["active"]:
+                x0, y0, x1, y1 = d["rect"]
+                w, h = x1 - x0, y1 - y0
+                nx, ny = x0 + dx, y0 + dy
+                try:
+                    with _RealPixels():
+                        _monitor_user32().MoveWindow(d["top"], nx, ny, w, h, 1)
+                except Exception as exc:
+                    pos_log(f"drag move failed: {exc!r}")
+                self._drag_highlight(nx + w // 2, ny + h // 2)
+        self._drag_schedule()
+
+    def _drag_begin(self) -> bool:
+        """The pointer passed the threshold: work out the slots and show them."""
+        d = self._drag
+        slots = self._drag_slot_rects(d["rect"])
+        if not slots:
+            pos_log("drag start failed: no monitor work area")
+            return False
+        d["slots"] = slots
+        d["active"] = True
+        self._show_drag_overlay()
+        pos_log(f"drag start rect={d['rect']} bounds={d.get('bounds')}")
+        return True
+
+    @staticmethod
+    def _drag_slot_keys(pill_h_logical: int) -> list:
+        """Every slot as (align, height, offset). Top and middle slots keep the
+        default lift; the bottom row sits flush on the taskbar; bottom-centre
+        stacks _DRAG_CENTRE_STACK slots, each one pill height plus a gap
+        above the last."""
+        step = max(1, int(pill_h_logical)) + _DRAG_STACK_GAP
+        keys = []
+        for align, height in _DRAG_SLOTS:
+            if height != "low":
+                keys.append((align, height, _POPUP_OFFSET_DEFAULT))
+            elif align == "centre":
+                keys.extend((align, height, _FLUSH_OFFSET + i * step)
+                            for i in range(_DRAG_CENTRE_STACK))
+            else:
+                keys.append((align, height, _FLUSH_OFFSET))
+        return keys
+
+    def _drag_slot_rects(self, rect: tuple) -> list:
+        """[((align, height, offset), (x0, y0, x1, y1)), ...] in real pixels:
+        exactly where _place_xy would put a pill of this size for each slot,
+        on the monitor the pill is on. So the slot drawn is the spot the pill
+        lands on."""
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        try:
+            bounds = self._get_monitor_workarea(self._status_cx, self._status_cy)
+        except Exception as exc:
+            pos_log(f"drag work area failed: {exc!r}")
+            return []
+        mon = getattr(self, "_last_overlay", None)
+        if mon is None:
+            return []
+        _px, py = self._gap_scale(True, mon)
+        saved = (self._popup_align, self._popup_height, self._popup_offset)
+        out = []
+        try:
+            for key in self._drag_slot_keys(round(h / py) if py else h):
+                self._popup_align, self._popup_height, self._popup_offset = key
+                x, y = self._place_xy(w, h, bounds, self._status_cx,
+                                      self._status_cy, False, True, py)
+                out.append((key, (x, y, x + w, y + h)))
+        finally:
+            self._popup_align, self._popup_height, self._popup_offset = saved
+        self._drag["bounds"], self._drag["py"] = bounds, py
+        return out
+
+    @staticmethod
+    def _nearest_slot(slots: list, cx: int, cy: int):
+        """The slot whose centre is nearest (cx, cy), or None."""
+        best, best_d = None, None
+        for key, (x0, y0, x1, y1) in slots:
+            dist = ((x0 + x1) / 2 - cx) ** 2 + ((y0 + y1) / 2 - cy) ** 2
+            if best_d is None or dist < best_d:
+                best, best_d = key, dist
+        return best
+
+    def _drag_slot_images(self, canvas, w: int, h: int, py: float) -> tuple:
+        """(idle, lit) slot pictures, drawn smooth at 4x by ui_render."""
+        import ui_render
+        r = max(6, round(9 * py))
+        lw = max(1, round(1.5 * py))
+        idle = ui_render.round_rect(canvas, w, h, r, "#3c3c3c",
+                                    outline="#8a8a8a", width=lw, bg="#000000")
+        lit = ui_render.round_rect(canvas, w, h, r, CP["accent"],
+                                   outline="#ffd08a", width=lw, bg="#000000")
+        return idle, lit
+
+    def _drag_highlight(self, cx: int, cy: int) -> None:
+        d = self._drag
+        ov = getattr(self, "_drag_ov", None)
+        if not d or not d["slots"]:
+            return
+        best = self._nearest_slot(d["slots"], cx, cy)
+        if best == d["slot"]:
+            return
+        prev, d["slot"] = d["slot"], best
+        if ov is None or not d.get("images"):
+            return
+        canvas = ov[1]
+        idle, lit = d["images"]
+        try:
+            if prev in d["items"]:
+                canvas.itemconfigure(d["items"][prev], image=idle)
+            if best in d["items"]:
+                canvas.itemconfigure(d["items"][best], image=lit)
+        except tk.TclError:
             pass
-        if self._settings_saver:
+
+    def _build_drag_overlay(self, main_root) -> None:
+        """The drop-slot overlay: one per-monitor DPI window, built once at
+        start-up and then kept mapped but invisible (alpha 0, parked
+        off-screen, click-through). Mapping a Tk window activates it, which
+        mid-dictation would take focus from the app being dictated into, so
+        it is mapped here, before any dictation, and only ever moved and
+        faded after."""
+        try:
+            main_root.update_idletasks()
+        except tk.TclError:
+            pass
+        with _RealPixels():
+            win = tk.Toplevel(main_root)
+            win.title(f"{brand.PRODUCT_NAME} Drop Slots")
+            win.withdraw()
+            win.geometry("1x1+-4000+-4000")
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.attributes("-alpha", 0.0)
+            win.attributes("-toolwindow", True)
+            win.configure(bg="#000000")
+            canvas = tk.Canvas(win, bg="#000000", width=1, height=1,
+                               highlightthickness=0, bd=0)
+            canvas.place(x=0, y=0)
+            win.update_idletasks()
+            hwnd = win.winfo_id()
+        u32 = ctypes.windll.user32
+        top = int(u32.GetAncestor(hwnd, 2) or hwnd)
+        # Never takes focus, never takes a click: every press goes straight
+        # through to whatever is underneath.
+        WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_EX_LAYERED = 0x08000000, 0x20, 0x80000
+        style = u32.GetWindowLongW(top, _GWL_EXSTYLE)
+        u32.SetWindowLongW(top, _GWL_EXSTYLE,
+                           style | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+        prev_fg = u32.GetForegroundWindow()
+        win.deiconify()
+        try:
+            main_root.update_idletasks()
+        except tk.TclError:
+            pass
+        with _RealPixels():
+            win.update_idletasks()
+        if prev_fg and prev_fg != top:
             try:
-                self._settings_saver(key, value)
+                u32.AllowSetForegroundWindow(-1)
+                u32.SetForegroundWindow(prev_fg)
             except Exception:
                 pass
+        self._drag_ov = (win, canvas, top)
+        self._apply_capture_affinity()
+
+    def _drag_ov_geometry(self, w: int, h: int, x: int, y: int) -> None:
+        """Size and place the overlay in real pixels (app context flushed
+        first, as _pill_edit does, so nothing else is laid out in real pixels)."""
+        win, canvas, _top = self._drag_ov
+        main = getattr(self, "_main_root", None)
+        if main is not None:
+            main.update_idletasks()
+        with _RealPixels():
+            canvas.configure(width=w, height=h)
+            win.geometry(f"{w}x{h}+{x}+{y}")
+            win.update_idletasks()
+
+    def _show_drag_overlay(self) -> None:
+        d = self._drag
+        ov = getattr(self, "_drag_ov", None)
+        if ov is None or d is None:
+            pos_log("drag overlay unavailable; pill still drags and drops")
+            return
+        win, canvas, top = ov
+        left, top_y, right, bottom = d["bounds"]
+        width, height = right - left, bottom - top_y
+        py = d["py"]
+        x0, y0, x1, y1 = d["rect"]
+        try:
+            self._drag_ov_geometry(width, height, left, top_y)
+            canvas.delete("all")
+            d["images"] = self._drag_slot_images(canvas, x1 - x0, y1 - y0, py)
+            idle = d["images"][0]
+            d["items"] = {}
+            for key, (sx0, sy0, _sx1, _sy1) in d["slots"]:
+                d["items"][key] = canvas.create_image(
+                    sx0 - left, sy0 - top_y, image=idle, anchor="nw")
+            canvas.create_text(width // 2, height // 2, text=_DRAG_HINT,
+                               fill="#ffffff",
+                               font=("Segoe UI", -max(13, round(18 * py)), "bold"))
+            win.attributes("-alpha", _DRAG_OVERLAY_ALPHA)
+            # Overlay to the front of the topmost band, then the pill above it.
+            flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOOWNERZORDER
+            ctypes.windll.user32.SetWindowPos(top, _HWND_TOP, 0, 0, 0, 0, flags)
+            self._assert_topmost()
+            d["slot"] = None
+            self._drag_highlight((x0 + x1) // 2, (y0 + y1) // 2)
+        except tk.TclError as exc:
+            pos_log(f"drag overlay show failed: {exc!r}")
+
+    def _hide_drag_overlay(self) -> None:
+        ov = getattr(self, "_drag_ov", None)
+        if ov is None:
+            return
+        win, canvas, _top = ov
+        try:
+            win.attributes("-alpha", 0.0)
+            canvas.delete("all")
+            self._drag_ov_geometry(1, 1, -4000, -4000)
+        except tk.TclError as exc:
+            pos_log(f"drag overlay hide failed: {exc!r}")
+
+    def _drag_finish(self, drop: bool, restore: bool = True) -> None:
+        """End a drag. drop=True puts the pill in the lit slot and saves it;
+        otherwise it goes back where it was (unless restore=False: the pill is
+        being hidden or swapped for the badge anyway)."""
+        d, self._drag = getattr(self, "_drag", None), None
+        if d is None or not d["active"]:
+            return
+        self._hide_drag_overlay()
+        slot = d.get("slot") if drop else None
+        pos_log(f"drag end drop={drop} slot={slot}")
+        if slot is not None:
+            self._commit_slot(*slot)
+        elif restore and self._mode == "status" and self._is_pill_root():
+            self._last_geometry = ""
+            try:
+                self._reposition(self._status_cx, self._status_cy)
+            except Exception as exc:
+                pos_log(f"drag cancel reposition failed: {exc!r}")
+
+    def _commit_slot(self, align: str, height: str, offset: int) -> None:
+        """Put the pill in a slot and remember it: popup_align, popup_height
+        and the slot's lift (popup_offset)."""
+        offset = max(_OFFSET_MIN, min(int(offset), _OFFSET_MAX))
+        self._popup_align, self._popup_height = align, height
+        self._popup_offset = offset
+        self._last_geometry = ""
+        if self._mode == "status" and self._is_pill_root():
+            try:
+                self._reposition(self._status_cx, self._status_cy)
+            except Exception as exc:
+                pos_log(f"drag drop reposition failed: {exc!r}")
+        if self._settings_saver:
+            for key, value in (("popup_align", align), ("popup_height", height),
+                               ("popup_offset", offset)):
+                try:
+                    self._settings_saver(key, value)
+                except Exception as exc:
+                    pos_log(f"drag drop save {key} failed: {exc!r}")
 
     def _draw_bars_initial(self) -> None:
         self._wave_canvas.delete("all")
@@ -2672,6 +2950,7 @@ class FloatingPopup:
             self._fg_watch_tick = None
 
     def _do_hide(self) -> None:
+        self._drag_finish(drop=False, restore=False)
         self._set_no_activate(True)
         self._stop_waveform()
         self._unregister_key_dismiss()
@@ -3250,7 +3529,7 @@ class FloatingPopup:
             y   = y_b if y_b + h <= bottom else rcy - h - gap
         else:
             # Fixed placement on whichever monitor the cursor is on. Horizontal
-            # placement follows popup_align (◂ ▸ arrows); vertical follows the
+            # placement follows popup_align (set by dragging); vertical follows the
             # popup_height preference, so it can sit out of the way of a chatbot's
             # input box (low, default) or up above the chat window (high).
             if self._popup_align == "left":
@@ -3265,21 +3544,20 @@ class FloatingPopup:
                 y = top + (bottom - top - h) // 2
             else:  # "low" (default) — hug the taskbar, clear of chat inputs
                 y = bottom - h - round(6 * py)
-            # Fine-nudge saved from the pill's ▴▾ arrows — lifts the popup clear
-            # of the taskbar (a couple mm by default) and sticks wherever the
-            # user parks it. The first-order guard below re-clamps into the
-            # work-area, so a large nudge can never push it off the top edge.
+            # The lift (popup_offset) raises the popup clear of the taskbar, a
+            # couple mm by default; each drop slot sets its own. The first-order
+            # guard below re-clamps into the work-area, so a large saved value
+            # can never push it off the top edge.
             y -= round(self._popup_offset * py)
 
         # First-order guard: keep the whole popup inside the work-area, so a
         # stale width or an odd monitor origin can never push the fixed popup
         # off an edge (the cut-off refine panel).
         #
-        # A NEGATIVE popup_offset is the user deliberately pushing the pill down
-        # into the taskbar strip with the ▾ arrow, so the bottom clamp for that
-        # case is the monitor's full rect, not its work area — clamping to the
-        # work area would silently undo every press past 0 and the arrow would
-        # look broken. The screen edge is still a hard stop.
+        # A NEGATIVE popup_offset (a flush bottom slot, or the retired ▾ arrow) sits the pill
+        # down in the taskbar strip on purpose, so the bottom clamp for that
+        # case is the monitor's full rect, not its work area. The screen edge
+        # is still a hard stop.
         bottom_limit = bottom
         if not near_cursor and self._popup_offset < 0:
             try:
@@ -3294,6 +3572,11 @@ class FloatingPopup:
         return x, y
 
     def _reposition(self, cx: int = 0, cy: int = 0, near_cursor: bool = False) -> None:
+        # While the pill is being dragged it is where the pointer is; a
+        # placement now (a status change, captions growing) would yank it out
+        # from under the pointer. The drop places it.
+        if self._dragging():
+            return
         # The pill's layout runs in real pixels (see _pill_edit; a no-op for
         # the badge and refine panel window), but the placement maths reads
         # monitors and the cursor in the app's own context, so that part is
@@ -3478,6 +3761,10 @@ class FloatingPopup:
         try:
             if not self.root or not self._mode:
                 self._size_watch_on = False
+                return
+            if self._dragging():
+                # Moved on purpose: no re-placing, healing or drift fix.
+                self.root.after(_SIZE_WATCH_MS, self._watch_pinned_size)
                 return
             if getattr(self, "_pinned_root", None) is self.root:
                 want = self._content_size()

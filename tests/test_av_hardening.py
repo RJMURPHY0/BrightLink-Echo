@@ -89,12 +89,18 @@ class ActivationScriptSigningTests(unittest.TestCase):
         with open(os.path.join(ROOT, ".github", "workflows", "build-release.yml"),
                   encoding="utf-8") as f:
             wf = yaml.safe_load(f)
-        self.names = [s.get("name") for s in wf["jobs"]["build-windows"]["steps"]]
-        self.steps = {s.get("name"): s for s in wf["jobs"]["build-windows"]["steps"]}
+        self.wf = wf
+        self.names = [s.get("name") for s in wf["jobs"]["sign-binaries"]["steps"]]
+        self.steps = {s.get("name"): s for s in wf["jobs"]["sign-binaries"]["steps"]}
 
     def test_the_script_is_signed_before_the_manifest_records_it(self):
-        self.assertLess(self.names.index("Sign activation script"),
-                        self.names.index("Write the installed-layout manifest"))
+        # Signing is job sign-binaries; the manifest is written in the later job
+        # package, which only starts from the signed files.
+        self.assertIn("Sign activation script", self.names)
+        package = self.wf["jobs"]["package"]
+        self.assertIn("sign-binaries", package["needs"])
+        self.assertIn("Write the installed-layout manifest",
+                      [s.get("name") for s in package["steps"]])
 
     def test_signing_the_script_never_blocks_a_release(self):
         step = self.steps["Sign activation script"]

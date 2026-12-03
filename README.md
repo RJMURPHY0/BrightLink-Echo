@@ -118,17 +118,12 @@ first run.)
 
 ## Supabase Auth Setup (Per-user history)
 
-If you want account creation/login and user-isolated history:
-
-1. In Supabase dashboard, enable Email auth and turn on **Confirm sign up**.
-2. Set **URL Configuration** (`Site URL` and allowed redirect URLs).
-3. Run `supabase_setup.sql` in Supabase SQL Editor.
-4. Set your owner account as admin:
-   `update public.profiles set role = 'admin' where email = 'your-email@example.com';`
-5. Restart the app. If no saved session exists, it now opens the login/sign-up screen.
-
-The app will then create users via Supabase Auth, auto-create a profile row, and enforce
-row-level policies so users only see their own `transcriptions` history.
+Echo signs in with the same BrightLink account as the other BrightLink apps. Its
+tables and row-level rules (each person sees only their own `transcriptions`
+history) live in the Brightlink repository's migrations, so there is nothing to
+set up from this repository. The old `supabase_setup.sql` was removed on
+2026-12-01: it described a retired stand-alone project and its admin rule would
+have let any signed-in user read every account's history if it were ever run.
 
 ---
 

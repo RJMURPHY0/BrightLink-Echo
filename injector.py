@@ -423,6 +423,18 @@ TERMINAL_CLASSES = frozenset({
 })
 TERMINAL_CLASS_PREFIXES = ("CASCADIA_",)
 
+# Classic console windows. A line break pasted or typed into one of these is
+# Enter, so every line of a dictation would run as its own command. They keep
+# their normal paste and typing routes but always get the text on one line.
+# (Windows Terminal is not listed: it warns before a multi-line paste.)
+CONSOLE_CLASSES = frozenset({
+    "ConsoleWindowClass",    # cmd / PowerShell under Windows Console Host
+    "PseudoConsoleWindow",   # ConPTY host window
+    "mintty",                # Git Bash, Cygwin, MSYS2
+    "PuTTY",
+    "VirtualConsoleClass",   # ConEmu, Cmder
+})
+
 # Modifier VK codes — released before final injection only
 _MODIFIERS = (
     0x10,
@@ -500,6 +512,18 @@ def _is_terminal_class(class_name: str) -> bool:
     if class_name in TERMINAL_CLASSES:
         return True
     return class_name.startswith(TERMINAL_CLASS_PREFIXES)
+
+
+def _is_console_class(class_name: str) -> bool:
+    """Any window where Enter runs a command: Windows Terminal or a classic
+    console."""
+    return _is_terminal_class(class_name) or class_name in CONSOLE_CLASSES
+
+
+def foreground_is_console() -> bool:
+    """True when the foreground window is a console of any kind. The app asks
+    this before pressing Enter for the person (auto-Enter)."""
+    return _is_console_class(_get_fg_class())
 
 
 def _get_focused_child(fg_hwnd: int) -> int:
@@ -1092,6 +1116,11 @@ class Injector:
         """
         if not text:
             return False
+        if _is_console_class(_get_fg_class()):
+            # In a console a typed line break is Enter: it would run the
+            # words so far as a command while the person is still speaking.
+            # One space per character, so the caller's count stays exact.
+            text = text.replace("\r", " ").replace("\n", " ")
         return self._direct_inject(text)
 
     def delete_stream(self, n: int) -> bool:
@@ -1152,6 +1181,12 @@ class Injector:
         # a raw ^V control-sequence to the running shell process instead.
         if _is_terminal_class(cls):
             return self._terminal_paste(text)
+
+        if cls in CONSOLE_CLASSES:
+            # Classic console: a line break is Enter on every route below
+            # (paste, WM_CHAR, typed), so the text always goes in on one line,
+            # dictated or AI-written. The trailing-space setting survives.
+            text = _one_line(text) + (" " if text.endswith(" ") else "")
 
         if _is_browser_class(cls) and not _is_game_class(cls):
             # Clipboard paste (Ctrl+V) is the most reliable method for ALL browser

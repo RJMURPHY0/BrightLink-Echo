@@ -162,8 +162,8 @@ _SILENT_STREAM_SECONDS = 25.0
 # mic_access.DEAD_PEAK (pinned by tests/test_mic_failed_pill.py). Used only by
 # the live "Mic failed" check: a mic that has never gone above it.
 _DEAD_PEAK = 0.0001
-# After Auto moves off a dead mic, the new one must show real signal within
-# this long or it is dropped too and the next one tried.
+# After Auto moves off a dead mic, a new one that shows real signal within
+# this long is proven; one that does not is set aside and the next one tried.
 _DEAD_VERIFY_SECONDS = 1.5
 # Backoff between silence-triggered reopens. A hardware-muted mic also delivers
 # exact zeros, and must settle into an occasional retry rather than a reopen
@@ -1664,10 +1664,16 @@ class Recorder:
         return nxt
 
     def switch_to_next_input(self) -> None:
-        """Reopen the warm stream on Auto's new pick, then prove it carries
-        sound; a mic that is dead too is dropped and the next one tried.
+        """Reopen the warm stream on Auto's new pick, then look for one that
+        provably carries sound: a mic that shows none is set aside and the
+        next one tried. Silence while nobody speaks is not proof a mic is dead
+        (a noise-suppressed mic sends exact zeros when idle, see
+        mic_health.py), so when NO mic can be proven the ones set aside here
+        are restored and Auto stays on its first pick, to be judged by the
+        next dictation (switch_from_dead_input).
         Bounded, Auto only, and abandoned the moment a dictation starts.
         Runs on a background thread, like every restart_warm call site."""
+        unproven: list[str] = []
         try:
             self.restart_warm()
             for _ in range(_PROBE_MAX_CANDIDATES):
@@ -1689,9 +1695,15 @@ class Recorder:
                     return
                 nxt = self._demote_dead_input(name, self.get_input_devices())
                 if not nxt:
-                    print(f"[Recorder] '{name}' sends no sound either; "
-                          "no other mic to try.")
-                    return
+                    break
+                unproven.append(name)
+                self.restart_warm()
+            if unproven:
+                for n in unproven:
+                    self._demoted_devices.discard(n.strip().lower())
+                self._active_device_index = None
+                print(f"[Recorder] No mic showed sound while idle; staying on "
+                      f"'{unproven[0]}' until the next dictation judges it.")
                 self.restart_warm()
         except Exception as e:
             print(f"[Recorder] Dead-mic switch failed (non-fatal): {e}")

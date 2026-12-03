@@ -142,7 +142,8 @@ def main(argv=None):
             if analysis_done(attrs, since):
                 results.append(summarise(name, sha, attrs, block_engines))
                 del waiting[name]
-            time.sleep(REQUEST_GAP)
+            if waiting:     # nothing left to ask for: no request to space out
+                time.sleep(REQUEST_GAP)
 
     pending = list(waiting.items())
     summary = markdown(results, pending)

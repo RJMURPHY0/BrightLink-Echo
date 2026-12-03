@@ -298,6 +298,12 @@ class AuthManager:
     def _attach_auth_listener(self, client) -> None:
         """Save session to disk whenever Supabase refreshes tokens."""
         def _on_state_change(event, session) -> None:
+            # Only the client in use may write the session file. A client
+            # that was signed out while offline keeps its session and its
+            # refresh timer, and its late TOKEN_REFRESHED used to put the
+            # previous person's session back on disk.
+            if self._client is not client:
+                return
             if session:
                 event_str = str(event)
                 if ("TOKEN_REFRESHED" in event_str or "SIGNED_IN" in event_str
@@ -401,24 +407,23 @@ class AuthManager:
             with open(path, "rb") as f:
                 raw = f.read()
 
-            # Support both new (DPAPI-encrypted) and legacy (plain JSON) files
+            # Only a file this Windows account encrypted is a session. A
+            # plain-JSON file is never accepted: anything able to drop a file
+            # here could otherwise sign Echo into an account of its choosing.
+            # (Every session since the first release has been encrypted.)
             try:
                 data = json.loads(_dpapi_decrypt(raw).decode())
             except Exception:
-                # Fall back to plain JSON for sessions saved before the upgrade
-                try:
-                    data = json.loads(raw.decode())
-                except Exception:
-                    # Neither decrypts nor parses — corrupt file or a
-                    # transient DPAPI/profile hiccup. Do NOT let this fall
-                    # into the auth-keyword heuristic below (the decode
-                    # error text contains "invalid", which used to delete
-                    # the session and silently sign the user out).
-                    print("[Auth] Session file unreadable (decrypt/parse "
-                          "failed), keeping it; will retry next launch.")
-                    _restore_log("FAIL: session file unreadable "
-                                 "(decrypt/parse), kept")
-                    return False
+                # Does not decrypt: a corrupt file or a transient
+                # DPAPI/profile hiccup. Do NOT let this fall into the
+                # auth-keyword heuristic below (the decode error text
+                # contains "invalid", which used to delete the session and
+                # silently sign the user out).
+                print("[Auth] Session file unreadable (decrypt/parse "
+                      "failed), keeping it; will retry next launch.")
+                _restore_log("FAIL: session file unreadable "
+                             "(decrypt/parse), kept")
+                return False
 
             client = self._get_client()
             at = data.get("access_token") or ""
@@ -917,19 +922,31 @@ class AuthManager:
     def sign_out(self) -> None:
         # Grab client before clearing so we can revoke server-side in background
         client = self._client
-        self._clear_session()
+        # Detach first: from here the old client's listener writes nothing.
         self._client = None
+        self._clear_session()
 
         def _revoke():
+            if not client:
+                return
             try:
-                if client:
-                    # Local scope: end THIS session only. The SDK default is
-                    # "global", which deletes every session the user has in
-                    # the shared Supabase project, signing them out of the CRM
-                    # and Notetaker too (and theirs out of Echo, 2026-10-21).
-                    client.auth.sign_out({"scope": "local"})
-            except Exception:
-                pass
+                # Local scope: end THIS session only. The SDK default is
+                # "global", which deletes every session the user has in
+                # the shared Supabase project, signing them out of the CRM
+                # and Notetaker too (and theirs out of Echo, 2026-10-21).
+                client.auth.sign_out({"scope": "local"})
+            except Exception as e:
+                print(f"[Auth] Server sign-out failed (signed out on this "
+                      f"PC anyway): {_short_err(e)}")
+            finally:
+                # Offline, the SDK raises before it drops its own session,
+                # so its refresh timer would still fire later. This is the
+                # SDK's own clean-up step (what its sign_out runs).
+                try:
+                    client.auth._remove_session()
+                except Exception as e:
+                    print(f"[Auth] Could not stop the old session's "
+                          f"refresh: {_short_err(e)}")
 
         threading.Thread(target=_revoke, daemon=True).start()
         print("[Auth] Signed out.")
