@@ -48,3 +48,25 @@ Mutation proof (restored with `git checkout -- spoken_commands.py`, `git status`
 **Bugs found (1)**: `apply_spoken_commands("three point five percent")` gives "three point 5%", not "3.5%". Marked `expectedFailure` in the new test with a `BUG found by holiday tests 2026-12-03:` comment. Also noted: `_words_to_number("nineteen ninety nine")` gives 118 (only used before "percent", so low impact). No code changed.
 
 **Next**: tests for `sentence_end`, `word_fixes` gaps, `stats` date helpers; audit of `stream_session` seams.
+
+## 2026-12-05
+
+**Branch**: `claude/holiday-work` existed; checked out from origin, `origin/main` merge was already up to date.
+
+**1. Can the tests run here?** Partly, same as before. `python3 -m unittest discover -s tests -p 'test_*.py'` (Python 3.13): 1738 tests, 32 failures, 164 errors, 102 skipped, 1 expected failure. The failures and errors are Windows or missing-package causes; pure-logic tests run.
+
+**2. New tests (1 file, 22 tests, all pass)**
+- `tests/test_holiday_sentence_end.py`: `sentence_end` full-stop detection, `looks_finished`, `apply` (smart, always, never, unknown mode, trailing comma), `match_ending`.
+
+Mutation proof (restored with `git checkout -- sentence_end.py`, `git status` clean apart from the new file):
+- `looks_finished` minimum word count changed from 3 to 1: 3 failures.
+- `match_ending` stop-adding condition inverted: 1 failure.
+- Existing `tests/test_sentence_end.py` still passes alongside (55 tests OK, 2 skipped).
+
+**3. Fixes: none.** Queue not re-read: earlier nights found nothing safe and reproducible, and the database tool was not needed.
+
+**4. Audit.** Not needed tonight.
+
+**Bugs found**: none.
+
+**Next**: `stats` date helpers, `list_format`, `word_confidence`; audit of `stream_session` seams.
