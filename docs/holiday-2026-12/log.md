@@ -70,3 +70,26 @@ Mutation proof (restored with `git checkout -- sentence_end.py`, `git status` cl
 **Bugs found**: none.
 
 **Next**: `stats` date helpers, `list_format`, `word_confidence`; audit of `stream_session` seams.
+
+## 2026-12-07
+
+**Branch**: `claude/holiday-work` existed; checked out from origin, `origin/main` merge was already up to date.
+
+**1. Can the tests run here?** Partly, same as before. `python3 -m unittest discover -s tests -p 'test_*.py'`: 1786 tests, 32 failures, 164 errors, 102 skipped, 1 expected failure (Windows or missing packages, e.g. no tkinter).
+
+**2. New tests (1 file, 26 tests, all pass)**
+- `tests/test_holiday_stats_helpers.py`: `stats._saved_minutes`, `refine_saved_seconds`, `refine_manual_seconds`, `_best_streak`, `_words_by_range` edge cases, `_utc_iso_to_local_date`, `config._months_back`, `named_range_bounds`, `parse_custom_range`.
+
+Mutation proof (restored with `git checkout -- <path>`, `git status` clean apart from the new file):
+- `stats._saved_minutes` floor at zero removed: 1 failure.
+- `stats._best_streak` weekday reset disabled: 1 failure.
+- `config._months_back` month-end clamp removed: 1 error.
+- Existing `test_stats_streak` and `test_refine_savings` still pass; `test_range_picker` cannot import here (no tkinter), same with or without my file.
+
+**3. Fixes: none.** Queue not re-read: earlier nights found nothing safe and reproducible.
+
+**4. Audit.** Not needed tonight.
+
+**Bugs found**: none.
+
+**Next**: `list_format`, `word_confidence.restrict_to_unsure`, `email_format`; audit of `stream_session` seams.
