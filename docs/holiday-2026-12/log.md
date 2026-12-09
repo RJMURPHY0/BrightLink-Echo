@@ -93,3 +93,25 @@ Mutation proof (restored with `git checkout -- <path>`, `git status` clean apart
 **Bugs found**: none.
 
 **Next**: `list_format`, `word_confidence.restrict_to_unsure`, `email_format`; audit of `stream_session` seams.
+
+## 2026-12-09
+
+**Branch**: `claude/holiday-work` existed; checked out from origin, `origin/main` merge was already up to date.
+
+**1. Can the tests run here?** Partly, same as before. `python3 -m unittest discover -s tests -p 'test_*.py'` (Python 3.13): see the counts in the commit run below; failures and errors are Windows or missing-package causes (no tkinter and similar).
+
+**2. New tests (1 file, 20 tests, all pass)**
+- `tests/test_holiday_word_confidence.py`: `word_confidence.is_unsure`, `aligned`, `by_offset`, `restrict_to_unsure` edge cases (insertion, deletion, no record, layout, custom limit), and `list_format.format_lists` basics.
+
+Mutation proof (restored with `git checkout -- word_confidence.py`, `git status` clean apart from the new file):
+- `is_unsure` made to treat unknown as unsure: 1 failure.
+- `restrict_to_unsure` opcode filter changed so insert and delete are no longer skipped: 1 failure, 1 error.
+- Existing `test_word_confidence` and `test_list_format` still pass alongside (84 tests OK, 8 skipped).
+
+**3. Fixes: none.** Queue read once (14 open items, same set as 1 December). Nothing is both safe and reproducible by a no-network unit test: 91b344e9 would need an existing test changed (as noted on 1 December); d5c2a0a7 is info only and needs stored audio; the rest are security, CI, installer, config or server work, all off limits.
+
+**4. Audit.** Not needed tonight.
+
+**Bugs found**: none.
+
+**Next**: `email_format` helpers, `text_expansion` pure helpers, `word_fixes` gaps; audit of `stream_session` seams.
