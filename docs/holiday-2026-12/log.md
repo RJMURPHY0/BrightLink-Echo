@@ -115,3 +115,26 @@ Mutation proof (restored with `git checkout -- word_confidence.py`, `git status`
 **Bugs found**: none.
 
 **Next**: `email_format` helpers, `text_expansion` pure helpers, `word_fixes` gaps; audit of `stream_session` seams.
+
+## 2026-12-11
+
+**Branch**: `claude/holiday-work` existed; checked out from origin, `origin/main` merge was already up to date.
+
+**1. Can the tests run here?** Partly, same as before. `python3 -m unittest discover -s tests -p 'test_*.py'`: 1806 tests, 33 failures, 164 errors, 102 skipped, 1 expected failure (Windows or missing packages, e.g. no tkinter), before tonight's new file.
+
+**2. New tests (1 file, 17 tests, all pass)**
+- `tests/test_holiday_text_expansion.py`: `text_expansion` whole-word matching, sentence-start casing, snippet bodies never recased, deleted and malformed entries, longest trigger wins, `validate_trigger` and `validate_sounds_like`.
+
+Mutation proof (each restored with `git checkout -- text_expansion.py`, `git status` clean apart from the new file):
+- leading word boundary removed from `_pattern_for`: 1 failure.
+- `_cased` deliberate-casing guard disabled: 1 failure.
+- `_starts_sentence` newline no longer counts: 1 failure.
+- Existing `test_text_expansion` passes alongside (61 tests OK, 14 skipped).
+
+**3. Fixes: none.** Queue not re-read: earlier nights found nothing safe and reproducible.
+
+**4. Audit.** Not needed tonight.
+
+**Bugs found**: none.
+
+**Next**: `email_format` helpers, `word_fixes.learn` gaps; audit of `stream_session` seams.
