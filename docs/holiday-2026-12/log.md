@@ -138,3 +138,25 @@ Mutation proof (each restored with `git checkout -- text_expansion.py`, `git sta
 **Bugs found**: none.
 
 **Next**: `email_format` helpers, `word_fixes.learn` gaps; audit of `stream_session` seams.
+
+## 2026-12-13
+
+**Branch**: `claude/holiday-work` existed; checked out from origin, `origin/main` merge was already up to date.
+
+**1. Can the tests run here?** Partly, same as before. `python3 -m unittest discover -s tests -p 'test_*.py'`: 1823 tests, 33 failures, 164 errors, 102 skipped, 1 expected failure (Windows or missing packages, e.g. no tkinter), before tonight's new file.
+
+**2. New tests (1 file, 17 tests, all pass)**
+- `tests/test_holiday_tech_terms_helpers.py`: `tech_terms._num`, `_version`, and `apply_tech_terms` rules (versioned families, GPT forms, English words left alone, Claude first-name guard, split versions, always-fixed names).
+
+Mutation proof (each restored with `git checkout -- tech_terms.py`, `git status` clean apart from the new file):
+- Claude first-name guard disabled: 1 failure.
+- tens added as 1 instead of their value: 1 failure.
+- Existing `test_tech_terms` passes alongside.
+
+**3. Fixes: none.** Queue not re-read: earlier nights found nothing safe and reproducible.
+
+**4. Audit.** Not needed tonight.
+
+**Bugs found**: none. Quirk, not asserted: "claude three point five sonnet" gives "Claude 3.5 sonnet" (lower-case tier word), a cosmetic choice.
+
+**Next**: `email_format`/`word_fixes.learn` gaps, `user_context` (no tests yet); audit of `stream_session` seams.
