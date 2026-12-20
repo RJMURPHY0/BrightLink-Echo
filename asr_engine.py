@@ -96,6 +96,27 @@ def _hf_base(version: str = DEFAULT_MODEL_VERSION) -> str:
             f"/resolve/{rev}")
 
 
+# Our own copy of the pinned files, byte for byte (same SHA-256s), as assets
+# of a GitHub release on Echo's repo. Tried first: on 2026-12-20 the uploader
+# rewrote the HuggingFace repo's history, the pinned revision went 404 and no
+# new install could fetch the model (the 1.8.63 release failed its download
+# step). The release is a pre-release, never "latest", so the updater (which
+# reads releases/latest) never sees it. HuggingFace stays as the fallback.
+_MIRROR_TAG = {"v2": "speech-model-parakeet-v2"}
+
+
+def _download_bases(version: str = DEFAULT_MODEL_VERSION) -> list:
+    """Where to fetch the model from, in order. Every source is checked
+    against the same pinned size and SHA-256, so the source never changes
+    which bytes are installed."""
+    bases = []
+    tag = _MIRROR_TAG.get(version)
+    if tag:
+        bases.append(f"https://github.com/{brand.GITHUB_REPO}/releases/download/{tag}")
+    bases.append(_hf_base(version))
+    return bases
+
+
 # name -> minimum sane size in bytes. A pinned version checks the exact size
 # instead; this floor only applies to a version with no pin.
 _MODEL_FILES = {
@@ -223,43 +244,55 @@ def download_model(
                 done_bytes += os.path.getsize(dest)
                 continue
             tmp = dest + ".part"
-            have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
             want = pinned[name][0] if name in pinned else 0
-            if want and have > want:
-                have = 0  # a .part longer than the file is junk
-            headers = {"User-Agent": brand.HTTP_USER_AGENT}
-            if have and (not want or have < want):
-                headers["Range"] = f"bytes={have}-"
-            url = f"{_hf_base(version)}/{name}"
-            req = urllib.request.Request(url, headers=headers)
-            if want and have == want:
-                pass  # finished last time, only the hash check was pending
-            else:
+            bases = _download_bases(version)
+            for i, base in enumerate(bases):
+                last = i == len(bases) - 1
+                have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+                if want and have > want:
+                    have = 0  # a .part longer than the file is junk
+                if want and have == want:
+                    break  # finished last time, only the hash check was pending
+                headers = {"User-Agent": brand.HTTP_USER_AGENT}
+                if have and (not want or have < want):
+                    headers["Range"] = f"bytes={have}-"
+                req = urllib.request.Request(f"{base}/{name}", headers=headers)
+                start_bytes = done_bytes
                 try:
-                    resp_cm = urllib.request.urlopen(req, timeout=60)
-                except urllib.error.HTTPError as e:
-                    if e.code == 416 and have:
-                        # The server will not resume this .part: drop it so
-                        # the next attempt starts clean instead of failing
-                        # the same way forever.
-                        os.remove(tmp)
-                    raise
-                with resp_cm as resp:
-                    # 206 = the server honoured the Range; anything else is
-                    # the whole file, so start the .part again.
-                    resumed = have and getattr(resp, "status", 200) == 206
-                    if resumed:
-                        done_bytes += have
-                    with open(tmp, "ab" if resumed else "wb") as f:
-                        while True:
-                            chunk = resp.read(1024 * 512)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            done_bytes += len(chunk)
-                            if progress:
-                                frac = min(0.99, done_bytes / _TOTAL_DOWNLOAD_BYTES)
-                                progress(frac, f"Downloading speech model… {done_bytes // 1_000_000} MB")
+                    try:
+                        resp_cm = urllib.request.urlopen(req, timeout=60)
+                    except urllib.error.HTTPError as e:
+                        if e.code == 416 and have:
+                            # The server will not resume this .part: drop it
+                            # so the next attempt starts clean instead of
+                            # failing the same way forever.
+                            os.remove(tmp)
+                        raise
+                    with resp_cm as resp:
+                        # 206 = the server honoured the Range; anything else
+                        # is the whole file, so start the .part again.
+                        resumed = have and getattr(resp, "status", 200) == 206
+                        if resumed:
+                            done_bytes += have
+                        with open(tmp, "ab" if resumed else "wb") as f:
+                            while True:
+                                chunk = resp.read(1024 * 512)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                done_bytes += len(chunk)
+                                if progress:
+                                    frac = min(0.99, done_bytes / _TOTAL_DOWNLOAD_BYTES)
+                                    progress(frac, f"Downloading speech model… {done_bytes // 1_000_000} MB")
+                    break
+                except Exception as e:
+                    if last:
+                        raise
+                    # This source failed: the next one carries on from the
+                    # .part (same bytes everywhere, checked by hash below).
+                    print(f"[ParakeetEngine] {name} from {base} failed ({e}); "
+                          f"trying the next source")
+                    done_bytes = start_bytes
             got = os.path.getsize(tmp)
             if want:
                 if got < want:

@@ -91,6 +91,44 @@ class PinningTests(unittest.TestCase):
             self.assertRegex(digest, r"^[0-9a-f]{64}$", name)
 
 
+class SourceTests(Base):
+    """2026-12-20: the HuggingFace uploader rewrote history and the pinned
+    revision went 404. Our own copy is fetched first, HuggingFace second."""
+
+    def test_our_copy_comes_first_and_huggingface_stays_as_fallback(self):
+        bases = asr_engine._download_bases("v2")
+        self.assertEqual(2, len(bases))
+        self.assertIn("github.com/RJMURPHY0/BrightLink-Echo/releases/download/", bases[0])
+        self.assertNotIn("/latest/", bases[0], "a fixed tag, never the app's latest release")
+        self.assertEqual(asr_engine._hf_base("v2"), bases[1])
+
+    def test_a_dead_first_source_falls_through_to_the_next(self):
+        good = self.serve()
+
+        def first_dead(req, timeout=None):
+            if "github.com" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+            return good_fn(req, timeout)
+
+        with good:
+            good_fn = asr_engine.urllib.request.urlopen
+            with mock.patch.object(asr_engine.urllib.request, "urlopen", first_dead), \
+                    mock.patch.object(asr_engine, "_MIRROR_TAG", {"vt": "x"}):
+                self.assertTrue(asr_engine.download_model(directory=self.dir, version="vt"))
+        self.assertTrue(asr_engine.verify_model_files(self.dir, "vt"))
+
+    def test_every_source_dead_reports_the_failure(self):
+        def dead(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        errors = []
+        with mock.patch.object(asr_engine.urllib.request, "urlopen", dead), \
+                mock.patch.object(asr_engine, "_MIRROR_TAG", {"vt": "x"}):
+            self.assertFalse(asr_engine.download_model(
+                directory=self.dir, version="vt", error_out=errors))
+        self.assertIn("404", errors[0])
+
+
 class DownloadTests(Base):
 
     def test_fresh_download_is_verified_and_lands(self):
