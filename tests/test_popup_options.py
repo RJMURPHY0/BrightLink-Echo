@@ -143,6 +143,23 @@ class BadgeDragTests(unittest.TestCase):
         self.root.update()
         self.assertEqual([], self.opened)
 
+    def test_the_watchdog_never_hides_a_held_badge(self):
+        import time as _t
+        p = self.popup
+        hidden = []
+        p._do_hide = lambda: hidden.append(True)
+        p._icon_entered = _t.time() - 3600
+        p._drag = self._armed(active=True)
+        try:
+            p._watchdog()
+            self.assertEqual([], hidden, "held: stays")
+            p._drag = None
+            p._watchdog()
+            self.assertEqual([True], hidden, "let go: the old badge goes")
+        finally:
+            del p._do_hide
+            p._drag = None
+
     def test_only_pill_and_badge_drag(self):
         p = self.popup
         self.assertTrue(p._draggable())

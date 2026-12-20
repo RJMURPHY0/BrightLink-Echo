@@ -1421,7 +1421,9 @@ class FloatingPopup:
             elif self._mode == "icon":
                 # The post-transcription badge is a brief affordance — auto-dismiss
                 # it so it never sits on screen indefinitely (the user's complaint).
-                if self._icon_entered and (now - self._icon_entered) > ICON_AUTO_DISMISS_SECS:
+                # Never while it is held or dragged (see _auto_dismiss_icon).
+                if (self._icon_entered and getattr(self, "_drag", None) is None
+                        and (now - self._icon_entered) > ICON_AUTO_DISMISS_SECS):
                     print("[Popup] Watchdog auto-dismissing lingering icon badge")
                     self._do_hide()
             elif self._mode is None:

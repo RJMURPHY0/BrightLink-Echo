@@ -284,6 +284,14 @@ def download_model(
                                 if progress:
                                     frac = min(0.99, done_bytes / _TOTAL_DOWNLOAD_BYTES)
                                     progress(frac, f"Downloading speech model… {done_bytes // 1_000_000} MB")
+                    if want and os.path.getsize(tmp) != want and not last:
+                        # A source that ended early (or sent the wrong file)
+                        # gets no more turns: the next one resumes or restarts.
+                        raise IOError(f"{name} from this source ended at "
+                                      f"{os.path.getsize(tmp)} of {want} bytes")
+                    if want and not last and _sha256(tmp) != pinned[name][1]:
+                        os.remove(tmp)
+                        raise IOError(f"{name} from this source failed its SHA-256 check")
                     break
                 except Exception as e:
                     if last:

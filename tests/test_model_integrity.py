@@ -117,6 +117,36 @@ class SourceTests(Base):
                 self.assertTrue(asr_engine.download_model(directory=self.dir, version="vt"))
         self.assertTrue(asr_engine.verify_model_files(self.dir, "vt"))
 
+    def _first_source_sends(self, files):
+        good = self.serve()
+        calls = []
+
+        def first_bad(req, timeout=None):
+            calls.append(req.full_url)
+            if "github.com" in req.full_url:
+                name = req.full_url.rsplit("/", 1)[1]
+                return _Resp(files[name])
+            return good_fn(req, timeout)
+
+        with good:
+            good_fn = asr_engine.urllib.request.urlopen
+            with mock.patch.object(asr_engine.urllib.request, "urlopen", first_bad), \
+                    mock.patch.object(asr_engine, "_MIRROR_TAG", {"vt": "x"}):
+                ok = asr_engine.download_model(directory=self.dir, version="vt")
+        return ok, calls
+
+    def test_a_short_file_from_the_first_source_is_finished_by_the_next(self):
+        short = {k: v[: len(v) // 2] for k, v in FILES.items()}
+        ok, _calls = self._first_source_sends(short)
+        self.assertTrue(ok)
+        self.assertTrue(asr_engine.verify_model_files(self.dir, "vt"))
+
+    def test_a_wrong_file_from_the_first_source_is_replaced_by_the_next(self):
+        wrong = {k: b"Q" * len(v) for k, v in FILES.items()}
+        ok, _calls = self._first_source_sends(wrong)
+        self.assertTrue(ok)
+        self.assertTrue(asr_engine.verify_model_files(self.dir, "vt"))
+
     def test_every_source_dead_reports_the_failure(self):
         def dead(req, timeout=None):
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
