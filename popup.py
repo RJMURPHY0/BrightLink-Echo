@@ -453,6 +453,7 @@ _GWL_EXSTYLE       = -20
 _WS_EX_TOPMOST     = 0x0008
 _SWP_NOSIZE        = 0x0001
 _SWP_NOMOVE        = 0x0002
+_SWP_NOZORDER      = 0x0004
 _SWP_NOACTIVATE    = 0x0010
 _SWP_NOOWNERZORDER = 0x0200
 # How often to re-assert while the popup is on screen. Fast enough that being
@@ -482,6 +483,9 @@ _ALIGN_ORDER = ("left", "centre", "right")
 # typed in. The bottom row sits flush on the taskbar's top edge, never over
 # it, and bottom-centre has _DRAG_CENTRE_STACK slots stacked above it so the
 # pill can be lifted clear of an AI chat's input box (Ryan, 2026-12-01).
+# The post-insert badge drags the same way into the same slots (Ryan,
+# 2026-12-20): a plain click still opens the refine panel, only a press that
+# moves past the threshold picks it up. Pill and badge share one saved spot.
 _DRAG_THRESHOLD = 5          # logical px before a press becomes a drag
 _DRAG_POLL_MS = 15           # pointer / button / Escape poll while dragging
 _DRAG_SLOTS = (
@@ -1736,14 +1740,21 @@ class FloatingPopup:
         return bool(_key_state(_VK_RBUTTON if swapped else _VK_LBUTTON) & 0x8000)
 
     def _dragging(self) -> bool:
-        """True while the pill has been picked up (past the threshold)."""
+        """True while the pill or badge has been picked up (past the threshold)."""
         d = getattr(self, "_drag", None)
         return bool(d and d.get("active"))
+
+    def _draggable(self) -> bool:
+        """The popup on screen can be dragged: the recording pill, or the
+        post-insert badge (never the refine panel, whose clicks are its own)."""
+        if self._mode == "status":
+            return self._is_pill_root()
+        return self._mode == "icon"
 
     def _drag_press(self, _event=None):
         """Pointer down on the pill: arm a drag. Nothing moves until the
         pointer travels _DRAG_THRESHOLD, so a plain click stays a click."""
-        if self._mode != "status" or not self._is_pill_root():
+        if not self._draggable():
             return None
         if getattr(self, "_drag", None) is not None:
             return "break"
@@ -1755,6 +1766,7 @@ class FloatingPopup:
             return None
         _px, py = self._gap_scale(True, getattr(self, "_last_overlay", None))
         self._drag = {"start": cur, "rect": rect, "top": top, "active": False,
+                      "mode": self._mode,
                       "threshold": max(2, round(_DRAG_THRESHOLD * py)),
                       "slots": [], "slot": None, "items": {}}
         self._drag_schedule()
@@ -1775,7 +1787,7 @@ class FloatingPopup:
         d = getattr(self, "_drag", None)
         if d is None:
             return
-        if self._mode != "status" or not self._is_pill_root():
+        if not self._draggable() or d.get("mode", "status") != self._mode:
             self._drag_finish(drop=False, restore=False)
             return
         if _key_state(_VK_ESCAPE) & 0x8000:
@@ -1797,7 +1809,14 @@ class FloatingPopup:
                 nx, ny = x0 + dx, y0 + dy
                 try:
                     with _RealPixels():
-                        _monitor_user32().MoveWindow(d["top"], nx, ny, w, h, 1)
+                        if d.get("mode") == "icon":
+                            # The badge's window is DPI-unaware and sized by
+                            # Windows: move it, never resize it.
+                            ctypes.windll.user32.SetWindowPos(
+                                d["top"], 0, nx, ny, 0, 0,
+                                _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE)
+                        else:
+                            _monitor_user32().MoveWindow(d["top"], nx, ny, w, h, 1)
                 except Exception as exc:
                     pos_log(f"drag move failed: {exc!r}")
                 self._drag_highlight(nx + w // 2, ny + h // 2)
@@ -2017,14 +2036,24 @@ class FloatingPopup:
         otherwise it goes back where it was (unless restore=False: the pill is
         being hidden or swapped for the badge anyway)."""
         d, self._drag = getattr(self, "_drag", None), None
-        if d is None or not d["active"]:
+        if d is None:
             return
+        if not d["active"]:
+            # Never picked up: a plain click. On the badge that opens the
+            # refine panel, exactly as a click did before it could be dragged.
+            if drop and d.get("mode") == "icon" and self._mode == "icon":
+                try:
+                    self.root.after(0, self._expand_to_panel)
+                except tk.TclError:
+                    pass
+            return
+        self._drag_ended_at = time.time()
         self._hide_drag_overlay()
         slot = d.get("slot") if drop else None
         pos_log(f"drag end drop={drop} slot={slot}")
         if slot is not None:
             self._commit_slot(*slot)
-        elif restore and self._mode == "status" and self._is_pill_root():
+        elif restore and self._draggable():
             self._last_geometry = ""
             try:
                 self._reposition(self._status_cx, self._status_cy)
@@ -2038,7 +2067,7 @@ class FloatingPopup:
         self._popup_align, self._popup_height = align, height
         self._popup_offset = offset
         self._last_geometry = ""
-        if self._mode == "status" and self._is_pill_root():
+        if self._draggable():
             try:
                 self._reposition(self._status_cx, self._status_cy)
             except Exception as exc:
@@ -2181,8 +2210,13 @@ class FloatingPopup:
         close.bind("<Enter>", lambda _e: close.configure(fg=CP["accent"]))
         close.bind("<Leave>", lambda _e: close.configure(fg=CP["subtext"]))
 
+        # Click opens the refine panel; press and move drags the badge into a
+        # slot like the pill (see _DRAG_*). The click fires on release, from
+        # _drag_finish, once the press is known not to be a drag.
+        self._icon_lbl = lbl
         for w in (self._icon_frame, lbl):
-            w.bind("<Button-1>", lambda _e: self.root.after(0, self._expand_to_panel))
+            w.bind("<ButtonPress-1>", self._drag_press)
+            w.bind("<ButtonRelease-1>", self._drag_release)
             w.bind("<Enter>", lambda _e: self._icon_frame.configure(bg=CP["btn_bg"]))
             w.bind("<Leave>", lambda _e: self._icon_frame.configure(bg=CP["bg"]))
 
@@ -2643,6 +2677,14 @@ class FloatingPopup:
     def _auto_dismiss_icon(self, stamp: float) -> None:
         if self._mode == "icon":
             if self._icon_entered == stamp:
+                if getattr(self, "_drag", None) is not None:
+                    # Held or being dragged: never pulled out from under the
+                    # pointer. Try again shortly.
+                    try:
+                        self.root.after(1000, lambda s=stamp: self._auto_dismiss_icon(s))
+                    except tk.TclError:
+                        pass
+                    return
                 self._do_hide()
             return          # a NEWER badge owns the hook — never unhook that one
         # The badge this timer belonged to is gone (a new dictation started, or
@@ -2810,6 +2852,19 @@ class FloatingPopup:
 
         def _poll():
             if self._dismiss_poll is not token:
+                return
+            if (self._dragging()
+                    or time.time() - getattr(self, "_drag_ended_at", 0.0) < 0.5):
+                # Escape cancels a drag; it must not also dismiss the badge.
+                # Keys down now count as held, so they never read as a tap.
+                for vk in _DISMISS_VKS:
+                    if state(vk) & 0x8000:
+                        held.add(vk)
+                enter_now[0] = False
+                try:
+                    self.root.after(KEY_DISMISS_POLL_MS, _poll)
+                except (tk.TclError, RuntimeError, AttributeError) as e:
+                    print(f"[Popup] Key-dismiss poll stopped: {e}")
                 return
             in_grace = time.time() - armed_at < KEY_DISMISS_GRACE_SECS
             pressed = False

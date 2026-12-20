@@ -83,6 +83,88 @@ class DragOverlayTests(unittest.TestCase):
                          "the caption keeps its clicks for scrollback")
 
 
+class BadgeDragTests(unittest.TestCase):
+    """The post-insert badge drags into the pill's slots (Ryan, 2026-12-20);
+    a plain click still opens the refine panel."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = _tk_root()
+        cls.popup = FloatingPopup()
+        cls.popup.initialize(cls.root)
+        cls.root.update()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.popup.root.destroy()
+        except Exception:
+            pass
+
+    def setUp(self):
+        self.opened = []
+        self.popup._expand_to_panel = lambda: self.opened.append(True)
+        self.popup._mode = "icon"
+        self.popup._drag = None
+
+    def tearDown(self):
+        self.popup._mode = None
+        self.popup._drag = None
+        del self.popup._expand_to_panel
+
+    def _armed(self, active=False):
+        return {"start": (0, 0), "rect": (0, 0, 10, 10), "top": 0,
+                "active": active, "mode": "icon", "threshold": 5,
+                "slots": [], "slot": None, "items": {}}
+
+    def test_badge_press_arms_a_drag_not_an_instant_open(self):
+        p = self.popup
+        for w in (p._icon_frame, p._icon_lbl):
+            self.assertTrue(w.bind("<ButtonPress-1>"), w)
+            self.assertTrue(w.bind("<ButtonRelease-1>"), w)
+            self.assertIn("_drag_press", w.bind("<ButtonPress-1>"),
+                          "no open-on-press: the click is decided on release")
+
+    def test_a_plain_click_opens_the_panel(self):
+        self.popup._drag = self._armed()
+        self.popup._drag_finish(drop=True)
+        self.root.update()
+        self.assertEqual([True], self.opened)
+
+    def test_escape_on_a_held_badge_does_not_open(self):
+        self.popup._drag = self._armed()
+        self.popup._drag_finish(drop=False)
+        self.root.update()
+        self.assertEqual([], self.opened)
+
+    def test_a_drag_does_not_open_the_panel(self):
+        self.popup._drag = self._armed(active=True)
+        self.popup._drag_finish(drop=True)
+        self.root.update()
+        self.assertEqual([], self.opened)
+
+    def test_only_pill_and_badge_drag(self):
+        p = self.popup
+        self.assertTrue(p._draggable())
+        p._mode = "refinement"
+        self.assertFalse(p._draggable(), "the refine panel keeps its own clicks")
+        self.assertIsNone(p._drag_press())
+
+    def test_drop_saves_the_shared_slot(self):
+        saved = {}
+        p = self.popup
+        p._settings_saver = lambda k, v: saved.__setitem__(k, v)
+        p._reposition = lambda *a, **k: None
+        try:
+            p._commit_slot("left", "high", 20)
+        finally:
+            p._settings_saver = None
+            del p._reposition
+        self.assertEqual({"popup_align": "left", "popup_height": "high",
+                          "popup_offset": 20}, saved)
+        self.assertEqual(("left", "high"), (p._popup_align, p._popup_height))
+
+
 class CaptureAffinityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
