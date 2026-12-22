@@ -123,7 +123,7 @@ class ReleaseTriggerTests(unittest.TestCase):
         self.assertEqual("exit 1", tail)
 
     def test_f_the_virustotal_reader_loads_no_installed_package(self):
-        run = _step(self.jobs["test"], "Read the VirusTotal verdict")["run"]
+        run = _step(self.jobs["scan"], "Read the VirusTotal verdict")["run"]
         self.assertRegex(run, r"python -I -S tools/vt_report\.py")
         # It is standard library only, so -S costs nothing.
         with open(os.path.join(ROOT, "tools", "vt_report.py"), encoding="utf-8") as f:
@@ -131,6 +131,36 @@ class ReleaseTriggerTests(unittest.TestCase):
         stdlib = {"argparse", "hashlib", "http.client", "json", "os", "sys", "time",
                   "urllib.error", "urllib.request"}
         self.assertEqual([], sorted(set(imports) - stdlib))
+
+    def test_h_the_virus_scan_never_shares_a_runner_with_the_build_it_judges(self):
+        # The self-test runs the installer. On the same runner it could have
+        # rewritten the verdict script or read the scan key (2 Dec 2026).
+        holders = sorted(n for n, j in self.jobs.items() if "VT_API_KEY" in str(j))
+        self.assertEqual(["scan"], holders)
+        scan = self.jobs["scan"]
+        self.assertEqual({"contents": "read"}, scan["permissions"])
+        self.assertNotIn("environment", scan)
+        text = str(scan["steps"])
+        for bad in ("selftest_install", "pip install", "asr_engine", "actions/cache@", "Start-Process"):
+            self.assertNotIn(bad, text)
+        check = _step(scan, "Check the SHA-256 list")
+        self.assertEqual("${{ needs.sign-installer.outputs.sums }}", check["env"]["SIGNED_SUMS"])
+        self.assertLessEqual({"sign-installer", "test", "scan"}, set(self.jobs["publish"]["needs"]))
+
+    def test_i_only_the_exact_files_we_mean_to_sign_can_be_signed(self):
+        for name, wanted in (("sign-binaries", ("$env:DIST_EXE", "'activate.ps1'")),
+                             ("sign-installer", ("$env:SETUP_ASSET",))):
+            steps = self.jobs[name]["steps"]
+            names = [s.get("name") for s in steps]
+            guard = names.index("Refuse unexpected files to sign")
+            self.assertLess(guard, names.index("Azure login (GitHub OIDC)"), name)
+            run = steps[guard]["run"]
+            self.assertIn("throw", run)
+            for w in wanted:
+                self.assertIn(w, run)
+            # One guarded folder for every signing step in the job.
+            signs = sum(str(s.get("uses", "")).startswith("azure/artifact-signing-action@") for s in steps)
+            self.assertEqual(signs, run.count("@{ Dir ="), name)
 
     def test_dry_runs_do_not_share_the_release_queue(self):
         group = self.wf["concurrency"]["group"]
