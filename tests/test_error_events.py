@@ -90,17 +90,30 @@ class LogErrorEventTests(unittest.TestCase):
         from postgrest.types import ReturnMethod
         self.assertEqual(fake.returning, [ReturnMethod.minimal])
 
-    def test_empty_fields_omitted_and_local_user_unstamped(self):
+    def test_empty_fields_omitted(self):
         logger, fake = self._logger()
-        logger.set_user("local")
+        logger.set_user("uid-123")
         logger.log_error_event("mic_silent", detail={"device": "Headset"})
         _, payload = self._wait(fake)[0]
         for absent in ("app_name", "app_exe", "window_class", "app_version",
-                       "transcription_created_at", "user_id"):
+                       "transcription_created_at"):
             self.assertNotIn(absent, payload)
+
+    def test_signed_out_sends_nothing(self):
+        # The database only takes reports from signed-in people: a signed-out
+        # Echo posted one every few minutes and each was refused (13 Nov 2026).
+        for user in (None, "", "local"):
+            with self.subTest(user=user):
+                logger, fake = self._logger()
+                logger.set_user(user)
+                with patch("supabase_client.threading.Thread") as thread:
+                    logger.log_error_event("mic_silent", detail={"peak": 0})
+                thread.assert_not_called()
+                self.assertEqual(fake.inserts, [])
 
     def test_non_dict_detail_wrapped(self):
         logger, fake = self._logger()
+        logger.set_user("uid-123")
         logger.log_error_event("inject_failed", detail="boom " * 200)
         _, payload = self._wait(fake)[0]
         self.assertIn("message", payload["detail"])
