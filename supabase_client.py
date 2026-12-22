@@ -497,6 +497,12 @@ class SupabaseLogger:
         if not self._enabled or not self._diagnostics_enabled:
             return
         owner = self._user_id
+        if not owner or owner == "local":
+            # Only signed-in people may write error_events, so a report sent
+            # while signed out was refused by the database every time. It stays
+            # in echo.log; a crash is kept by crash_watch and sent once signed in.
+            print(f"[Supabase] error_event {event_type} not sent: signed out.")
+            return
         payload = {
             "event_type": event_type,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -515,8 +521,7 @@ class SupabaseLogger:
             payload["app_version"] = app_version
         if transcription_created_at:
             payload["transcription_created_at"] = transcription_created_at
-        if owner and owner != "local":
-            payload["user_id"] = owner
+        payload["user_id"] = owner
         payload = telemetry_scrub.scrub_event(payload)
 
         def _insert():
@@ -782,6 +787,9 @@ class SupabaseLogger:
                  .table("org_members")
                  .select("display_name,sender_name")
                  .eq("user_id", self._user_id)
+                 # Someone in two companies gets their first one, every time.
+                 .order("created_at")
+                 .order("org_id")
                  .limit(1)
                  .execute())
             if r.data:
