@@ -328,12 +328,27 @@ class ElevationTests(unittest.TestCase):
             self.assertEqual(audio_engine.RESTARTED, audio_engine.restart(timeout=5))
         self.assertEqual(1, len(calls))
 
-    def test_the_log_path_reaches_the_elevated_copy(self):
+    def test_no_file_path_is_handed_to_the_elevated_copy(self):
         with mock.patch.object(audio_engine, "_shell_execute", return_value=0) as se:
             audio_engine.restart(log_path=r"C:\some where\startup.log")
         params = se.call_args[0][2]
-        self.assertIn(r'"C:\some where\startup.log"', params)
+        self.assertNotIn("startup.log", params)
+        self.assertTrue(params.endswith(audio_engine.HELPER_ARG), params)
         self.assertEqual(r"C:\some where\startup.log", se.call_args[1]["log_path"])
+
+    def test_the_elevated_log_is_echos_own_and_never_a_link(self):
+        import tempfile
+
+        import data_paths
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(data_paths, "local_dir", lambda: tmp):
+            path = os.path.join(tmp, "startup-error.log")
+            self.assertEqual(path, audio_engine.helper_log_path())
+            other = os.path.join(tmp, "other.txt")
+            with open(other, "w") as f:
+                f.write("x")
+            os.link(other, path)
+            self.assertEqual("", audio_engine.helper_log_path())
 
     def test_the_prompt_is_owned_by_echos_window_when_it_is_in_front(self):
         with mock.patch.object(audio_engine, "_owner_window", return_value=1234),                 mock.patch.object(audio_engine, "_shell_execute", return_value=0) as se:
@@ -359,7 +374,7 @@ class ElevationTests(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("restart_elevated(sys.argv[2] if len(sys.argv) > 2 else \"\")", src)
+        self.assertIn("restart_elevated(audio_engine.helper_log_path())", src)
         self.assertIn("audio_engine.restart(log_path=_startup_log_path())", src)
 
     def test_app_exits_with_the_elevated_halfs_code(self):

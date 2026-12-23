@@ -37,8 +37,8 @@ HELPER_ERROR = 4  # the elevated copy hit an unexpected error
 
 # The elevated copy of Echo runs restart_elevated() and exits with its code.
 # app.py checks for it before any heavy import or the single-instance mutex.
-# An optional second argument is a log file for the elevated copy's errors:
-# a windowless build has nowhere else to put them.
+# It takes no other argument: an admin process never writes to a path it was
+# handed, it works out its own log (helper_log_path).
 HELPER_ARG = "--restart-audio-engine"
 
 _SERVICE = "Audiosrv"
@@ -119,6 +119,27 @@ def _log(log_path: str, msg: str) -> None:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Audio engine: {msg}\n")
     except OSError as e:
         print(f"[AudioEngine] Could not write {log_path}: {e}")
+
+
+def helper_log_path() -> str:
+    """Where the elevated copy logs its errors: Echo's own startup log. "" when
+    that file or its folder is a link, so admin rights never follow one into
+    somewhere else."""
+    try:
+        import data_paths
+        folder = data_paths.local_dir()
+        path = os.path.join(folder, "startup-error.log")
+        for p in (folder, path):
+            if not os.path.lexists(p):
+                continue
+            st = os.lstat(p)
+            if (getattr(st, "st_file_attributes", 0) & 0x400        # reparse point
+                    or (os.path.isfile(p) and st.st_nlink > 1)):    # hard link
+                return ""
+        return path
+    except Exception as e:
+        print(f"[AudioEngine] No log for the elevated restart: {e}")
+        return ""
 
 
 def _tool(name: str) -> str:
@@ -485,7 +506,7 @@ def restart(timeout: float = 300.0, log_path: str = "") -> int:
             worker, result = _pending
         else:
             program, args = _helper_command()
-            params = subprocess.list2cmdline(args + ([log_path] if log_path else []))
+            params = subprocess.list2cmdline(args)
             hwnd = _owner_window()
             result = []
 
@@ -510,8 +531,7 @@ def restart(timeout: float = 300.0, log_path: str = "") -> int:
 
 
 if __name__ == "__main__":
-    # Source runs: restart() elevates `pythonw audio_engine.py HELPER_ARG [log]`.
+    # Source runs: restart() elevates `pythonw audio_engine.py HELPER_ARG`.
     if HELPER_ARG in sys.argv[1:]:
-        i = sys.argv.index(HELPER_ARG)
-        sys.exit(restart_elevated(sys.argv[i + 1] if len(sys.argv) > i + 1 else ""))
+        sys.exit(restart_elevated(helper_log_path()))
     sys.exit(1)

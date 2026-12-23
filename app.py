@@ -53,7 +53,7 @@ sys.argv = _url_launch_argv(sys.argv)
 # the version handoff, so it never touches the running copy.
 if sys.platform == "win32" and sys.argv[1:2] == ["--restart-audio-engine"]:
     import audio_engine
-    os._exit(audio_engine.restart_elevated(sys.argv[2] if len(sys.argv) > 2 else ""))
+    os._exit(audio_engine.restart_elevated(audio_engine.helper_log_path()))
 
 # Boost to above-normal immediately — before heavy project imports (tkinter, PIL, faster-whisper)
 # so the entire loading phase runs at elevated priority, not just post-import code.
