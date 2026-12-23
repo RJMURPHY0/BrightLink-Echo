@@ -6246,7 +6246,7 @@ class AppWindow:
                                                           pady=(7, 0))
 
         # ── Dictation hotkeys ────────────────────────────────────────────────
-        card1 = self._card(parent, inner_pad=(18, 8), margin=(0, 4))
+        card1 = self._card(parent, inner_pad=(18, 6), margin=(0, 2))
         _card_title(card1, "mic", "Dictation",
                     "Control your dictation with ease.")
 
@@ -6326,7 +6326,7 @@ class AppWindow:
         self._ptt_save_btn.pack(anchor="w", pady=(5, 0))
 
         # ── Refine selection hotkey ───────────────────────────────────────────────
-        card2 = self._card(parent, inner_pad=(18, 8), margin=(0, 4))
+        card2 = self._card(parent, inner_pad=(18, 6), margin=(0, 2))
         _card_title(card2, "wand", "Refine selection",
                     "Improve any selected text instantly.",
                     help_text=self._HELP_REFINE)
@@ -6365,11 +6365,11 @@ class AppWindow:
             text="Alt+F: speak feedback, then tap again to review.",
             fg=C["subtext"], bg=C["bg"], font=("Segoe UI", 9),
             anchor="w", justify="left", wraplength=300)
-        feedback_hint.pack(fill="x", padx=24, pady=(4, 8))
+        feedback_hint.pack(fill="x", padx=24, pady=(0, 2))
         self._autowrap(feedback_hint)
         self._surface_btn(parent, "Type feedback or request a feature",
             self._open_general_feedback, font=("Segoe UI", 9), padx=10,
-            pady=6, bg=C["bg"]).pack(anchor="w", padx=24, pady=(0, 8))
+            pady=3, bg=C["bg"]).pack(anchor="w", padx=24, pady=(0, 2))
 
     # Help text is one short line of plain words. It is the first thing a new
     # user reads, so it says what the key does and stops there.
