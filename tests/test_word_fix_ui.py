@@ -65,7 +65,7 @@ class FixWordsTests(unittest.TestCase):
         w._auth = types.SimpleNamespace(user_email=self.EMAIL)
         w._config = FakeConfig()
         w._db = types.SimpleNamespace(
-            update_transcription=lambda item, text: self.updates.append(text))
+            update_transcription=lambda item, text, heard=None: self.updates.append(text))
         w._hist_all = [self.item]
         w._hist_expanded_key = w._history_item_key(self.item)
         w._hist_confirm_key = None

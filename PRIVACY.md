@@ -1,6 +1,6 @@
 # BrightLink Echo privacy policy
 
-Last updated: 21 November 2026
+Last updated: 23 December 2026
 
 BrightLink Echo is a Windows dictation app published by BRIGHTLINK (OS) LTD,
 registered in England and Wales, company number 17459281. This policy covers
@@ -14,6 +14,11 @@ saved in your Windows user folder. Your vocabulary, snippets and learned
 phrases are also backed up to your BrightLink account when you are signed in
 (see "Your words are always backed up" below). The text of your dictations and
 your recordings stay on your computer, except for these:
+
+Each History entry also records which app you dictated into: its name and where
+its program file is on your computer (a location that can include your Windows
+user name). When you correct a dictation with Fix words, Echo also keeps what
+it first wrote beside your correction, on your computer only, never uploaded.
 
 - **The AI accuracy check**, which is on by default when you are signed in. It
   sends the text of a dictation, never the audio, to an AI provider to fix
@@ -53,7 +58,8 @@ between computers. It is off on every computer until you switch it on there.
 While it is on, these are stored in your account and copied to your other
 computers that also have it on:
 
-- The text of your dictations (your History) and their recordings
+- The text of your dictations (your History) and their recordings, with the app
+  name and program file location recorded for each one
 - The fragments of speech Echo counts to learn phrases
 - Your preferences (not machine settings such as your microphone or hotkeys)
 

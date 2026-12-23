@@ -8541,7 +8541,8 @@ class AppWindow:
             if undo:
                 self._sync_library("vocabulary")
                 self.refresh_libraries()
-        self._replace_history_text(item, st["key"], new)
+        # A hand fix: keep what Echo first wrote beside it (local only).
+        self._replace_history_text(item, st["key"], new, heard=old)
         if undo:
             def _undo():
                 try:
@@ -8559,12 +8560,14 @@ class AppWindow:
         else:
             self.show_toast("Fixed. Nothing to learn from that change.")
 
-    def _replace_history_text(self, item: dict, key: str, new_text: str) -> None:
+    def _replace_history_text(self, item: dict, key: str, new_text: str,
+                              heard: Optional[str] = None) -> None:
         """Give a History row new text, locally, in the cloud and on screen,
         keeping it open (a local row's key includes its text)."""
         if self._db is not None:
             try:
-                self._db.update_transcription(item, new_text)
+                extra = {"heard": heard} if heard is not None else {}
+                self._db.update_transcription(item, new_text, **extra)
             except Exception as exc:
                 print(f"[History] Update failed: {exc}")
         item["transcribed_text"] = new_text
