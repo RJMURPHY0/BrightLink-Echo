@@ -10364,6 +10364,9 @@ class AppWindow:
         _toggle_card("auto_enter", "Press Enter After Insert",
                      "Presses Enter after each dictation.",
                      False, icon="enter")
+        _toggle_card("voice_commands", "Voice Commands",
+                     'Say "scratch that" to drop a sentence, "press enter" to send.',
+                     False, icon="enter")
         _toggle_card("copy_to_clipboard", "Copy to Clipboard",
                      "Also leaves each dictation on the clipboard.",
                      False, icon="clipboard")

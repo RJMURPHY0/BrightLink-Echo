@@ -100,7 +100,7 @@ from config import Config, AI_ACCURACY_CHECK_DEFAULT
 # sounddevice and pystray — ~3s of import time that used to run before the
 # window could paint. They are imported inside _init_core (background thread)
 # so first paint is near-instant; _core_ready gates everything that needs them.
-from spoken_commands import apply_spoken_commands
+from spoken_commands import apply_spoken_commands, apply_voice_commands
 from disfluency import destutter
 import homophones
 import cloud_sync  # noqa: F401  (top-level so PyInstaller always bundles it)
@@ -3080,6 +3080,23 @@ class WhisperFlowApp:
                 print(f"[App] Spoken symbols: {len(transcribed_text)} -> {len(_sc)} chars")
                 transcribed_text = _sc
 
+        # "scratch that" and "press enter", only when switched on. Never under
+        # Live Typing: those words are already in the document.
+        press_enter = False
+        if (transcribed_text and getattr(self.config, "voice_commands", False)
+                and not getattr(self.config, "live_inject", False)):
+            _vc, press_enter = apply_voice_commands(transcribed_text)
+            if _vc != transcribed_text:
+                transcribed_text = _vc
+                upgrading = False   # a second pass would bring the words back
+                if not transcribed_text:
+                    print("[App] Voice command: everything scratched")
+                    if audio_writer is not None:
+                        audio_writer.abort()
+                    self.hotkey_manager.set_idle()
+                    self.feedback.error_occurred("Scratched, nothing typed")
+                    return
+
         # Spoken lists: "first … second …" becomes a numbered list, an
         # announced comma series becomes bullets. Before the user libraries so
         # a snippet BODY is never re-shaped — a body is verbatim, and one
@@ -3301,7 +3318,7 @@ class WhisperFlowApp:
                 _inject_exc = str(e)
                 print(f"[App] Injection error (popup will still appear): {e}")
 
-            if (result and getattr(self.config, "auto_enter", False)
+            if (result and (press_enter or getattr(self.config, "auto_enter", False))
                     and self._auto_enter_allowed()):
                 import keyboard as kb
                 time.sleep(0.05)
@@ -3391,6 +3408,7 @@ class WhisperFlowApp:
                     window_class=self._get_window_class(hwnd),
                     transcription_created_at=_created_at)
             elif (result and not _streamed_live
+                    and not press_enter
                     and not getattr(self.config, "auto_enter", False)):
                 # A claimed success is not always the truth ("cursor stays,
                 # text never appears"). Classic Edit controls can be read back

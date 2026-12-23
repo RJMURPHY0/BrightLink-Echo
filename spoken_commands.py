@@ -370,3 +370,36 @@ def apply_spoken_commands(text: str) -> str:
         out = re.sub(r" +([.,!?;:])", r"\1", out)
         out = out.strip()
     return out
+
+
+# ── Voice commands (off unless switched on: Config.voice_commands) ──────────
+# Only a command standing on its own counts, so "can you delete that" and
+# "you can press enter" stay as words.
+_SCRATCH = re.compile(
+    r"(?:(?:^|(?<=[.!?\n]))[ \t]*(?:scratch|delete) that"
+    r"|(?<=,)[ \t]*scratch that)(?![^.!?,;\n])[.!?,;]*", re.IGNORECASE)
+_PRESS_ENTER = re.compile(
+    r"(?:^|(?<=[.!?\n]))[ \t]*press enter[.!]?\s*$", re.IGNORECASE)
+
+
+def apply_voice_commands(text: str):
+    """(text, press_enter). "scratch that" and "delete that" drop the sentence
+    before them; "press enter" at the very end asks for Enter after the paste.
+    Empty text means everything was scratched."""
+    if not text:
+        return text, False
+    press = False
+    m = _PRESS_ENTER.search(text)
+    if m and text[:m.start()].strip():
+        text, press = text[:m.start()].rstrip(), True
+    while True:
+        m = _SCRATCH.search(text)
+        if not m:
+            return text, press
+        before = text[:m.start()].rstrip(" \t").rstrip(".!?,;")
+        cut = max(before.rfind(c) for c in ".!?\n")
+        kept = before[:cut + 1].rstrip(" \t")
+        after = text[m.end():].lstrip(" \t")
+        after = after[:1].upper() + after[1:]
+        gap = "" if not kept or not after or kept.endswith("\n") else " "
+        text = (kept + gap + after).strip()
