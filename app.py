@@ -429,6 +429,9 @@ class WhisperFlowApp:
         # The vocab editor's "Suggest mishearings" button uses the refiner (same
         # object throughout, so live key changes are picked up without re-setting).
         self.app_window.set_ai_refiner(self.ai_refiner)
+        # Snippets from the account wait for an OK on this PC; the Snippets
+        # page shows them.
+        self.app_window.set_snippet_approvals(self._approvals())
         # Cloud Sync (Settings > Account). Built always, does nothing until the
         # user turns it on; start() runs once an account is signed in.
         from cloud_sync import CloudSync
@@ -3634,6 +3637,31 @@ class WhisperFlowApp:
         except Exception as exc:
             print(f"[App] User library setup failed (non-fatal): {exc}")
 
+    def _approvals(self):
+        """The one holder of snippets waiting for an OK."""
+        store = getattr(self, "_snippet_approvals", None)
+        if store is None:
+            from snippet_approval import SnippetApprovals
+            store = self._snippet_approvals = SnippetApprovals()
+        return store
+
+    def _announce_waiting_snippets(self, email: str) -> None:
+        """One quiet notice per incoming change: tray, else corner toast."""
+        count = self._approvals().take_unannounced(self.config, email)
+        if not count:
+            return
+        noun = "snippet" if count == 1 else "snippets"
+        verb = "is" if count == 1 else "are"
+        message = (f"{count} {noun} from your account {verb} waiting for your "
+                   f"OK. Open Snippets in the Learning tab.")
+
+        def _notify():
+            tray = getattr(self, "tray", None)
+            if tray is None or not tray.notify(message, brand.PRODUCT_NAME):
+                self.app_window.show_toast(message, 8000)
+
+        self.app_window._ui_after(0, _notify)
+
     def _sync_user_libraries(self) -> None:
         """Two-way merge of vocabulary and snippets with Supabase.
 
@@ -3641,6 +3669,9 @@ class WhisperFlowApp:
         the merged set so the other machine converges too. Entirely optional:
         if the tables do not exist the fetch returns [] and everything carries
         on from the local copy, which is what actually drives dictation.
+
+        Snippets differ: an incoming new or changed one waits for an OK on this
+        PC (snippet_approval) and only what is newer here is pushed.
         """
         try:
             import vocab_store
@@ -3651,6 +3682,20 @@ class WhisperFlowApp:
         changed = False
         for kind in ("vocabulary", "snippets"):
             try:
+                if kind == "snippets":
+                    remote = self.db.fetch_library(kind, strict=True)
+                    if remote is None:
+                        continue    # unread account: keep, push nothing
+                    approvals = self._approvals()
+                    held = approvals.waiting(self.config, email)
+                    push, updated = approvals.sync(self.config, email, remote)
+                    # Redraw only for something new to show: a redraw empties
+                    # an editor somebody is typing in.
+                    changed = (changed or updated
+                               or approvals.waiting(self.config, email) != held)
+                    self.db.push_library(kind, push)
+                    self._announce_waiting_snippets(email)
+                    continue
                 remote = self.db.fetch_library(kind)
                 local = vocab_store.load_all(self.config, kind, email)
                 merged = vocab_store.merge(local, remote)

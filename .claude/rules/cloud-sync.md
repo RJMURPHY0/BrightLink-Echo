@@ -1,5 +1,5 @@
 ---
-paths: ["supabase_client.py", "cloud_sync.py", "stats.py", "audio_store.py", "phrase_learning.py", "vocab_store.py", "voice_training.py"]
+paths: ["supabase_client.py", "cloud_sync.py", "stats.py", "audio_store.py", "phrase_learning.py", "vocab_store.py", "snippet_approval.py", "voice_training.py"]
 ---
 # Cloud Sync
 
@@ -11,3 +11,4 @@ Full history: docs/decisions/cloud-sync.md
 - Diagnostics may carry a text sample only when Cloud Sync is on (the app.py reporter strips `sample`/`text`/`excerpt`).
 - Synced recordings are named `audio_store.canonical_key(created_at)`, never the raw digits of the timestamp string.
 - Only preferences go in `cloud_sync.SYNCED_SETTINGS`: never hardware, hotkeys, popup geometry, install behaviour, engine/model or secrets.
+- A snippet from the account is never written to `config.snippets` when it adds one or changes its trigger or text: it goes through `snippet_approval` and waits for the user. Never push this PC's whole snippet list after a local edit.

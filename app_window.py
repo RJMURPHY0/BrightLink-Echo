@@ -10952,6 +10952,20 @@ class AppWindow:
     def _account_email(self) -> str:
         return (getattr(self._auth, "user_email", "") or "")
 
+    def set_snippet_approvals(self, approvals) -> None:
+        """The app hands over the holder of snippets waiting for an OK."""
+        self._snippet_approvals = approvals
+
+    def _lib_waiting(self, kind: str) -> list:
+        approvals = getattr(self, "_snippet_approvals", None)
+        if kind != "snippets" or approvals is None:
+            return []
+        try:
+            return approvals.waiting(self._config, self._account_email())
+        except Exception as exc:
+            print(f"[UI] waiting snippets load failed (non-fatal): {exc}")
+            return []
+
     def _lib_matches(self, kind: str, entry: dict, query: str) -> bool:
         if not query:
             return True
@@ -11052,8 +11066,10 @@ class AppWindow:
             return
         spec = self._LIB_SPECS[kind]
         entries = self._lib_entries(kind)
+        waiting = self._lib_waiting(kind)
         key = self._list_key(entries, state.get("editing"),
-                             state.get("query", ""), state.get("error", ""))
+                             state.get("query", ""), state.get("error", ""),
+                             waiting)
         if (if_changed and key == state.get("drawn_key")
                 and holder.winfo_children()):
             self._usearch_filter_hits = state.get("drawn_hits", 0)
@@ -11069,6 +11085,10 @@ class AppWindow:
                 state["count_lbl"].configure(
                     text=f"{n} {singular if n == 1 else plural}")
 
+            # Above the list and never filtered by search: it needs an answer.
+            if waiting:
+                self._draw_waiting(holder, waiting)
+
             editing = state.get("editing")
             if editing == "new":
                 self._draw_library_editor(holder, kind, None)
@@ -11079,7 +11099,7 @@ class AppWindow:
             state["drawn_key"] = key
             state["drawn_hits"] = len(shown)
 
-            if not entries and editing != "new":
+            if not entries and editing != "new" and not waiting:
                 self._draw_library_empty(holder, kind)
                 return
             if entries and not shown:
@@ -11123,6 +11143,88 @@ class AppWindow:
         btn.pack()
         btn.bind("<Enter>", lambda _e: btn.configure(bg=C["accent_hover"]))
         btn.bind("<Leave>", lambda _e: btn.configure(bg=C["accent"]))
+
+    # ── Snippets waiting for an OK ───────────────────────────────────────────
+
+    def _draw_waiting(self, holder: tk.Frame, waiting: list) -> None:
+        def _text(parent, text, *, fg=None, font=("Segoe UI", 8), pady=(0, 0)):
+            lbl = tk.Label(parent, text=text, fg=fg or C["subtext"],
+                           bg=parent.cget("bg"), font=font, anchor="w",
+                           justify="left")
+            lbl.pack(fill="x", pady=pady)
+            self._autowrap(lbl)
+            return lbl
+
+        head = tk.Frame(holder, bg=C["bg"])
+        head.pack(fill="x", padx=20, pady=(4, 6))
+        if len(waiting) > 1:
+            self._surface_btn(
+                head, "Approve all",
+                lambda: self._snippets_approve(
+                    [(w["id"], w["version"]) for w in waiting]),
+                font=("Segoe UI", 9), padx=12, pady=6).pack(side="right")
+        tk.Label(head, text="Waiting for your OK", fg=C["accent"], bg=C["bg"],
+                 font=("Segoe UI", 11, "bold")).pack(side="left")
+        note = tk.Frame(holder, bg=C["bg"])
+        note.pack(fill="x", padx=20, pady=(0, 8))
+        _text(note, "These came from your account. Dictation will not use "
+                    "them until you approve them.")
+
+        for item in waiting:
+            old, new = item["current"], item["incoming"]
+            card = self._card(holder, margin=(0, 6), inner_pad=(16, 12))
+            _text(card, new.get("name") or new.get("trigger") or "",
+                  fg=C["text"], font=("Segoe UI", 10, "bold"))
+            _text(card, "Changed snippet" if old else "New snippet")
+            sides = ([("NOW ON THIS PC", old, C["subtext"])] if old else [])
+            sides.append(("FROM YOUR ACCOUNT", new, C["text"]))
+            for heading, row, colour in sides:
+                _text(card, heading, pady=(8, 0))
+                _text(card, f'say "{row.get("trigger") or ""}"',
+                      fg=C["accent"])
+                _text(card, row.get("body") or "", fg=colour,
+                      font=("Segoe UI", 9), pady=(2, 0))
+            actions = tk.Frame(card, bg=C["surface"])
+            actions.pack(fill="x", pady=(10, 0))
+            pair = (item["id"], item["version"])
+            approve = RoundedButton(
+                actions, text="Approve",
+                command=lambda p=pair: self._snippets_approve([p]),
+                fg=C["bg"], fill=C["accent"], font=("Segoe UI", 9, "bold"),
+                padx=16, pady=7, radius=8)
+            approve.pack(side="left")
+            approve.bind("<Enter>", lambda _e, b=approve: b.configure(
+                bg=C["accent_hover"]))
+            approve.bind("<Leave>", lambda _e, b=approve: b.configure(
+                bg=C["accent"]))
+            self._surface_btn(
+                actions, "Decline",
+                lambda p=pair: self._snippets_decline(*p),
+                font=("Segoe UI", 9), padx=14, pady=6,
+            ).pack(side="left", padx=(10, 0))
+
+    def _snippets_approve(self, items: list) -> None:
+        self._snippets_answer(
+            [rid for rid, _v in items],
+            lambda a: a.approve(self._config, self._account_email(), items))
+
+    def _snippets_decline(self, rid: str, version: str) -> None:
+        self._snippets_answer(
+            [], lambda a: a.decline(self._config, self._account_email(), rid,
+                                    version))
+
+    def _snippets_answer(self, replaced: list, action) -> None:
+        state = self._lib_state("snippets")
+        try:
+            action(self._snippet_approvals)
+        except Exception as exc:
+            print(f"[UI] snippet approval failed: {exc}")
+            self.show_toast(f"Couldn't save that: {exc}")
+        # An editor open on a replaced snippet still holds the old text.
+        if state.get("editing") in replaced:
+            state["editing"] = None
+        self._render_library("snippets")
+        self._refresh_library_counts()
 
     def _draw_library_row(self, holder: tk.Frame, kind: str,
                           entry: dict) -> None:
@@ -11415,15 +11517,16 @@ class AppWindow:
 
         try:
             import vocab_store
-            vocab_store.upsert(self._config, kind, payload,
-                               self._account_email())
+            saved = vocab_store.upsert(self._config, kind, payload,
+                                       self._account_email())
         except Exception as exc:
             return _fail(f"Couldn't save: {exc}")
 
+        only = self._lib_edited_here(kind, saved.get("id"))
         state["editing"] = None
         state["error"] = ""
         self._render_library(kind)
-        self._sync_library(kind)
+        self._sync_library(kind, only=only)
         self._refresh_library_counts()
 
     def _lib_delete(self, kind: str, entry_id) -> None:
@@ -11433,11 +11536,23 @@ class AppWindow:
                                     self._account_email())
         except Exception as exc:
             print(f"[UI] {kind} delete failed (non-fatal): {exc}")
+        only = self._lib_edited_here(kind, entry_id)
         self._lib_close_editor(kind)
-        self._sync_library(kind)
+        self._sync_library(kind, only=only)
         self._refresh_library_counts()
 
-    def _sync_library(self, kind: str, on_done=None) -> None:
+    def _lib_edited_here(self, kind: str, entry_id):
+        """A local edit settles anything waiting on that snippet. Returns what
+        to push: only that snippet, because pushing the whole list would put
+        this PC's older copy of a held or declined one over the account's."""
+        if kind != "snippets":
+            return None
+        approvals = getattr(self, "_snippet_approvals", None)
+        if approvals is not None:
+            approvals.forget(self._account_email(), entry_id)
+        return entry_id
+
+    def _sync_library(self, kind: str, on_done=None, only=None) -> None:
         """Push this account's entries to Supabase, fire-and-forget. The local
         copy is already saved and already live, so a missing table or a dead
         connection costs nothing."""
@@ -11449,6 +11564,8 @@ class AppWindow:
         import vocab_store
         owner = self._db._user_id
         entries = vocab_store.load_all(self._config, kind, self._account_email())
+        if only is not None:
+            entries = [e for e in entries if e.get("id") == only]
 
         def _worker():
             try:
@@ -11472,8 +11589,10 @@ class AppWindow:
                 singular, plural = self._LIB_SPECS[kind]["unit"]
                 n = len(self._lib_entries(kind))
                 unit = singular if n == 1 else plural
+            held = len(self._lib_waiting(kind))
             try:
-                lbl.configure(text=f"{n} {unit}")
+                lbl.configure(text=f"{n} {unit}"
+                              + (f", {held} waiting" if held else ""))
             except tk.TclError:
                 pass
 

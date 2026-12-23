@@ -717,22 +717,24 @@ class SupabaseLogger:
             print(f"[Supabase] {table} push failed (non-fatal): {e}")
             return False
 
-    def fetch_library(self, kind: str) -> list:
+    def fetch_library(self, kind: str, *, strict: bool = False):
         """This account's entries from Supabase, tombstones included so a
         delete made on another machine survives the merge. [] on any failure,
         which is indistinguishable from "nothing synced yet" and is exactly
-        how it should behave."""
+        how it should behave. `strict` returns None instead, for the caller
+        that must not push over an account it could not read."""
+        failed = None if strict else []
         table = self._LIBRARY_TABLES.get(kind)
         if not table or not self.library_active:
-            return []
+            return failed
         if not self._user_id or self._user_id == "local":
-            return []
+            return failed
         try:
             rows = (self._get_client().table(table).select("*")
                     .eq("user_id", self._user_id).execute().data or [])
         except Exception as e:
             print(f"[Supabase] {table} fetch failed (non-fatal): {e}")
-            return []
+            return failed
         out = []
         for r in rows:
             entry = {
