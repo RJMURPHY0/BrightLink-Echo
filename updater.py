@@ -540,7 +540,7 @@ def file_sha256(path: str) -> str:
 def authenticode_signer(path: str) -> tuple:
     """(status, subject, issuer) of *path*'s Authenticode signature, as
     Windows sees it. ("", "", "") when it cannot be read."""
-    p = path.replace("'", "''")
+    p = system_tools.ps_quote(path)
     ps = (f"$s = Get-AuthenticodeSignature -LiteralPath '{p}'; "
           "Write-Output ([string]$s.Status); "
           "Write-Output ([string]$s.SignerCertificate.Subject); "
@@ -847,8 +847,8 @@ def spawn_swap_script(new_exe: str, current_exe: str, pid: int,
     installed hash, restoring the backup if it is wrong. A plain Copy-Item over
     the exe reported success for a truncated file; nothing here can."""
     # Escape single quotes in paths for PowerShell single-quoted strings
-    new_ps  = new_exe.replace("'", "''")
-    cur_ps  = current_exe.replace("'", "''")
+    new_ps  = system_tools.ps_quote(new_exe)
+    cur_ps  = system_tools.ps_quote(current_exe)
     want = (sha256 or "").lower().replace("'", "")
     launch_flag = "$true" if launch else "$false"
     # Beside the exe, never %TEMP%: "-ExecutionPolicy Bypass -File" on a script
@@ -856,7 +856,7 @@ def spawn_swap_script(new_exe: str, current_exe: str, pid: int,
     # folder is writable, since the script replaces the exe in it.
     ps_file = ps_file or os.path.join(os.path.dirname(os.path.abspath(current_exe)),
                                       f"{brand.FILE_SLUG}_update.ps1")
-    log_file = (log_file or _swap_log_path()).replace("'", "''")
+    log_file = system_tools.ps_quote(log_file or _swap_log_path())
     script = f"""
 $NewExe = '{new_ps}'
 $CurExe = '{cur_ps}'

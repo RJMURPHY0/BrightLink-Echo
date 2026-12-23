@@ -270,7 +270,7 @@ def rename_shortcuts(links: list, old_names: list, listdir=os.listdir,
 
 
 def _ps_quote(value: str) -> str:
-    return str(value).replace("'", "''")
+    return system_tools.ps_quote(value)
 
 
 def shortcut_script(paths: list, exe: str) -> str:

@@ -5902,9 +5902,9 @@ def _repair_desktop_shortcut(target: str) -> None:
     if not getattr(sys, "frozen", False):
         return
     import subprocess
-    t = target.replace("'", "''")
+    t = system_tools.ps_quote(target)
     names = ", ".join(
-        "'" + f"{name}.lnk".replace("'", "''") + "'"
+        "'" + system_tools.ps_quote(f"{name}.lnk") + "'"
         for name in brand.product_names()
     )
     ps = (

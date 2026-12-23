@@ -11,6 +11,16 @@ import os
 _FALLBACK = r"C:\Windows\System32"
 
 
+# PowerShell ends a single-quoted string at any of these, not only at '.
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+_PS_DOUBLED = str.maketrans({c: c * 2 for c in _PS_QUOTES})
+
+
+def ps_quote(value) -> str:
+    """*value* made safe to sit inside a PowerShell single-quoted string."""
+    return str(value).translate(_PS_DOUBLED)
+
+
 def system32_dir() -> str:
     """The Windows System32 folder, from GetSystemDirectoryW."""
     try:
