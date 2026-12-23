@@ -584,6 +584,14 @@ class Config:
             except Exception as e:
                 print(f"[Config] Could not remove the legacy stored password: {e}")
 
+        # The installed app only ever talks to BrightLink's own backend: a
+        # config file cannot send sign-ins and dictations somewhere else.
+        if (getattr(sys, "frozen", False) and config.supabase_url
+                and config.supabase_url != _SHARED_SUPABASE_URL):
+            print("[Config] Ignoring a different backend address in config.json.")
+            config.supabase_url = _SHARED_SUPABASE_URL
+            config.supabase_key = _SHARED_SUPABASE_KEY
+
         # One-time migration: the hold/toggle mode UI is gone. Hands-free
         # (toggle) belongs to the main bind and hold-to-talk to the
         # push-to-talk bind, so a legacy "hold" main bind is coerced to

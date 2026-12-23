@@ -91,6 +91,11 @@ def _local_history_path() -> str:
     return os.path.join(folder, "history.json")
 
 
+# Parsed tombstone file, re-read only when it changes on disk: every filter of
+# history asks for it and the file only ever grows.
+_stones_cache: dict = {}
+
+
 def _tombstones_path() -> str:
     return os.path.join(os.path.dirname(_local_history_path()),
                         "history-tombstones.json")
@@ -1545,6 +1550,11 @@ class SupabaseLogger:
                 path = _tombstones_path()
                 if not os.path.exists(path):
                     return []
+                st = os.stat(path)
+                sig = (path, st.st_mtime_ns, st.st_size)
+                if _stones_cache.get("sig") == sig:
+                    # Copies: callers flip "pending" on the stones they get.
+                    return [dict(s) for s in _stones_cache["stones"]]
                 with open(path, "r", encoding="utf-8") as f:
                     raw = json.load(f) or []
             except Exception as e:
@@ -1553,11 +1563,14 @@ class SupabaseLogger:
             stones = [s for s in (_upgrade_stone(r) for r in raw) if s]
             if any(not isinstance(r, dict) or r.get("v") != 2 for r in raw):
                 self._save_tombstones(stones)
+            else:
+                _stones_cache.update(sig=sig, stones=[dict(s) for s in stones])
             return stones
 
     def _save_tombstones(self, stones: list) -> bool:
         try:
             with _local_history_lock:
+                _stones_cache.clear()
                 with open(_tombstones_path(), "w", encoding="utf-8") as f:
                     json.dump(stones, f, ensure_ascii=False)
             return True

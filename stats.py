@@ -730,7 +730,9 @@ class StatsStore:
                 seeded = bool(u["seeded"])
 
             seed = None
-            if not seeded:
+            # The backfill downloads the account's past dictations, so it waits
+            # for Cloud Sync. Daily figures above come down either way.
+            if not seeded and getattr(self._db, "sync_active", False):
                 seed = self._seed_from_transcriptions(client, uid)
 
             changed = False

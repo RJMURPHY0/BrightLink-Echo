@@ -451,6 +451,17 @@ class CloudSync:
         stamps = dict(getattr(self._config, "sync_stamps", None) or {})
         values, merged_stamps, apply_here = merge_settings(
             local_vals, stamps, remote, defaults)
+        # Pressing Enter sends what was dictated, so it is only ever switched
+        # ON at the PC itself; switching it off still follows you.
+        if apply_here.get("auto_enter"):
+            del apply_here["auto_enter"]
+            merged_stamps = {k: v for k, v in merged_stamps.items()
+                             if k != "auto_enter"}
+            pushed_stamps = dict(merged_stamps,
+                                 auto_enter=str((remote.get("stamps") or {})
+                                                .get("auto_enter") or ""))
+        else:
+            pushed_stamps = merged_stamps
         for key, value in apply_here.items():
             try:
                 self._apply_setting(key, value)
@@ -467,7 +478,7 @@ class CloudSync:
             except Exception:
                 pass
         return self._db.push_state("settings",
-                                   {"values": values, "stamps": merged_stamps})
+                                   {"values": values, "stamps": pushed_stamps})
 
     def push_settings_soon(self) -> None:
         """A synced setting changed here: push it a moment later (debounced,
