@@ -5,6 +5,7 @@ conversion changes what the user said, so the must-not-fire half matters most.""
 import unittest
 
 from spoken_commands import apply_spoken_commands as sc
+from spoken_numbers import apply_spoken_numbers
 from text_expansion import apply_snippets, apply_vocabulary
 
 
@@ -68,6 +69,36 @@ class Converts(unittest.TestCase):
             ("twenty pounds for ten people", "20 pounds for 10 people"),
         ])
 
+    def test_money_said_with_the_sign(self):
+        self.check([
+            ("dollar sign twenty five thousand", "$25,000"),
+            ("pound sign two hundred and fifty", "£250"),
+            ("pound sign one point five million", "£1.5 million"),
+            ("dollar sign five", "$5"),
+            ("two million percent", "2,000,000%"),
+        ])
+
+    def test_every_number_comes_out_exact(self):
+        ones = ("zero one two three four five six seven eight nine ten eleven twelve "
+                "thirteen fourteen fifteen sixteen seventeen eighteen nineteen").split()
+        tens = "x x twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+        def say(n):
+            if n < 20:
+                return ones[n]
+            if n < 100:
+                return tens[n // 10] + (f" {ones[n % 10]}" if n % 10 else "")
+            if n < 1000:
+                return f"{ones[n // 100]} hundred" + (f" and {say(n % 100)}" if n % 100 else "")
+            rest = n % 1000
+            return f"{say(n // 1000)} thousand" + (
+                "" if not rest else f" and {say(rest)}" if rest < 100 else f" {say(rest)}")
+
+        for n in [*range(10, 2000), *range(2000, 1000000, 997)]:
+            want = f"{n:,}" if n >= 10000 else str(n)
+            self.assertEqual(sc(f"we need {say(n)} seats"), f"we need {want} seats")
+            self.assertEqual(sc(f"dollar sign {say(n)} seats"), f"${want} seats")
+
     def test_a_pair_is_written_one_way(self):
         self.check([
             ("nine out of ten", "9 out of 10"),
@@ -104,12 +135,35 @@ class LeavesAlone(unittest.TestCase):
             "a couple hundred and fifty", "the nineteen eighties",
             "twenty twenty vision", "at one point five people left",
             # names
+            "Meet Twenty First Group tomorrow", "twenty five's enough",
             "the Twenty One Club", "King Louis the Sixteenth was",
             # digits already there, streets, saints
             "won 2-1. St Mirren next", "21 St James Road", "move 8080 to two places",
         ):
             with self.subTest(s):
                 self.assertEqual(sc(s), s)
+
+    def test_addresses_keep_their_words(self):
+        self.assertEqual(sc("email twenty at example dot com"), "email twenty@example.com")
+        self.assertEqual(sc("ryan twenty five at gmail dot com"), "ryan twenty five@gmail.com")
+        self.assertEqual(sc("go to twenty five dot com"), "go to twenty five.com")
+
+    def test_never_half_converted(self):
+        """Random runs of number words: no figure may sit beside a leftover."""
+        import random
+        import re
+        rng = random.Random(7)
+        words = ("one two five nine ten twelve twenty thirty ninety hundred thousand "
+                 "million and oh").split()
+        left = re.compile(r"\d(?: |-)(?:one|two|five|nine|ten|twelve|twenty|thirty|ninety"
+                          r"|hundred|thousand)\b|\b(?:ten|twelve|twenty|thirty|ninety"
+                          r"|hundred|thousand|million)(?: |-)\d")
+        for _ in range(20000):
+            run = " ".join(rng.choice(words) for _ in range(rng.randint(2, 6)))
+            said = rng.choice(["we need ", "$", "at ", "in ", "the ", ""]) + run + \
+                rng.choice(["", ".", " people", "'s", "@x.com", " percent"])
+            out = apply_spoken_numbers(said)
+            self.assertIsNone(left.search(out), f"{said!r} -> {out!r}")
 
     def test_a_count_before_an_ordinal_phrase(self):
         self.assertEqual(sc("twenty first class stamps"), "20 first class stamps")
@@ -153,6 +207,9 @@ class SavedPhrases(unittest.TestCase):
         self.assertEqual(apply_snippets(sc("send form twenty five please"), snip),
                          "send BODY please")
         self.assertEqual(apply_snippets("send form twenty five please", snip),
+                         "send BODY please")
+        named = [{"trigger": "Form Twenty Five", "body": "BODY", "enabled": True}]
+        self.assertEqual(apply_snippets(sc("send form twenty five please"), named),
                          "send BODY please")
         vocab = [{"term": "21st.dev", "sounds_like": ["twenty first dev"], "enabled": True}]
         self.assertEqual(apply_vocabulary(sc("use twenty first dev"), vocab), "use 21st.dev")

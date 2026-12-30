@@ -57,7 +57,7 @@ _CARD = _alt([*_CARDINALS, *_SCALES])
 _AND = "".join(f"|(?<={s}){_SEP}and{_SEP}{_alt(_CARDINALS)}" for s in _SCALES)
 _AND_ORD = "|".join(f"(?<={s}){_SEP}and{_SEP}" for s in _SCALES)
 _RUN = re.compile(
-    rf"(?<![\w.,'’$£€-])(?P<a>a[ \t]+(?=hundred|thousand|million))?"
+    rf"(?<![\w.,'’@-])(?P<a>a[ \t]+(?=hundred|thousand|million))?"
     rf"(?P<run>(?:zero|nought)(?=[ \t]+point[ \t]+{_alt(_DIGITS)}\b)"
     rf"|{_CARD}(?:{_SEP}(?:{_CARD}|oh(?={_SEP}{_alt(_ONES)}\b)){_AND})*"
     rf"|{_alt([*_ORD_TEENS, *_ORD_TENS])})\b"
@@ -122,6 +122,15 @@ _TIME_NEXT = re.compile(
     _CLOSE + r"|[ \t]+(?:on|in|and|to|or|if|because|when|so|but|until|till"
     r"|today|tonight|tomorrow|every|this|next|sharp|monday|tuesday|wednesday"
     r"|thursday|friday|saturday|sunday)\b)", re.IGNORECASE)
+
+# A run is converted whole or not at all: "$twenty five thousand" must never
+# become "$twenty 5000", nor "twenty five's" "20 five's".
+_CUT_BEFORE = re.compile(rf"\b{_CARD}{_SEP}$", re.IGNORECASE)
+_CUT_AFTER = re.compile(rf"{_SEP}{_CARD}(?![\w])", re.IGNORECASE)
+# Part of an address the earlier pass built: "twenty@example.com", "five.com".
+_ADDRESS_NEXT = re.compile(r"[@_]|\.\w")
+_PERCENT_NEXT = re.compile(r"[ \t-]+per[ \t]?cent\b", re.IGNORECASE)
+_DATE_NEXT = re.compile(rf"[ \t]+(?:of[ \t]+)?{_MONTH}\b", re.IGNORECASE)
 
 _LINK = r"[ \t]+(?:to|or|past|out[ \t]+of)[ \t]+"
 _LINK_NEXT = re.compile(rf"({_LINK})({_alt([*_TEENS, *_TENS])}|\d\d)\b", re.IGNORECASE)
@@ -261,6 +270,9 @@ def _sub_run(m: "re.Match") -> str:
     words = re.split(r"[ \t-]+", run.lower())
     if m.group("a"):
         words = ["one", *words]
+    if (_CUT_BEFORE.search(before) or _ADDRESS_NEXT.match(after)
+            or (not dec and _CUT_AFTER.match(after))):
+        return whole
 
     if words[0] in _ORDINALS:                       # "the fifteenth"
         # "a twentieth of it" is a fraction; "tenth" is a date only; idiom.
@@ -285,6 +297,8 @@ def _sub_run(m: "re.Match") -> str:
             if not _SECOND_IS_TIME.match(after):
                 return whole
             fits = False
+        if fits and _mid_sentence_name(run, before) and not _DATE_NEXT.match(after):
+            return whole                            # "Meet Twenty First Group"
         if fits:
             return _suffix(base + _ORDINALS[last])
     after = tail + after
@@ -308,7 +322,8 @@ def _sub_run(m: "re.Match") -> str:
         return "50/50" + tail
     if joined == "twenty four seven":
         return "24/7" + tail
-    special = _year(words, before, after) or _time(words, before, after)
+    special = None if before.endswith(("$", "£", "€")) else (
+        _year(words, before, after) or _time(words, before, after))
     if special:
         return special + tail
     if m.group("a") and len(words) == 2:            # plain "a hundred"
@@ -321,7 +336,8 @@ def _sub_run(m: "re.Match") -> str:
     if len(words) == 1 and n >= 10 and (
             _COUNT_PREV.search(before) or _COUNT_NEXT.match(after)):
         return whole
-    return _write(n) + tail
+    # "2 million" reads well; "2 million%" does not.
+    return (f"{n:,}" if _PERCENT_NEXT.match(after) else _write(n)) + tail
 
 
 def _paired(word: str, before: str, after: str) -> bool:
@@ -340,7 +356,8 @@ def _paired(word: str, before: str, after: str) -> bool:
 def _sub_price(m: "re.Match") -> str:
     n = _cardinal(re.split(r"[ \t-]+", m.group(1).lower()))
     pence = _two_digits(re.split(r"[ \t-]+", m.group(3).lower()))
-    if n is None or pence is None:
+    before = m.string[max(0, m.start() - 20):m.start()]
+    if n is None or pence is None or _CUT_BEFORE.search(before):
         return m.group(0)
     return f"{ {'p': '£', 'd': '$', 'e': '€'}[m.group(2)[0].lower()]}{n:,}.{pence}"
 

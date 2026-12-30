@@ -88,8 +88,10 @@ def _compile(pairs):
     """
     pairs = [(p, r) for p, r in pairs if p]
     # Numbers reach here already as figures ("form twenty five" -> "form 25"),
-    # so a phrase saved with number words must match both spellings.
-    pairs += [(n, r) for p, r in pairs if (n := apply_spoken_numbers(p)) != p]
+    # so a phrase saved with number words must match both spellings. Lower case,
+    # or "Form Twenty Five" would be taken for a name and left alone.
+    pairs += [(n, r) for p, r in pairs
+              if (n := apply_spoken_numbers(p.lower())) != p.lower()]
     if not pairs:
         return None, {}
     pairs.sort(key=lambda pr: len(pr[0]), reverse=True)
