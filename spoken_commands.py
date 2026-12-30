@@ -8,6 +8,7 @@ Spoken symbol commands — convert dictated character names into the characters.
     "ryan dot murphy at ftc dash ss dot com"  -> "ryan.murphy@ftc-ss.com"
     "fifty four percent"                -> "54%"
     "1.2 times speed"                   -> "1.2x speed"
+    "the twenty first of October"       -> "the 21st of October"
 
 Deliberately conservative: a symbol NAME is only swapped for its symbol when
 that name is almost never dictated as literal prose. Plain punctuation words
@@ -28,6 +29,7 @@ import re
 
 from tech_terms import apply_tech_terms
 from common_terms import apply_common_terms
+from spoken_numbers import apply_spoken_numbers
 from spoken_emoji import apply_spoken_emoji
 
 _S = r"[ \t]*"  # horizontal space only — never swallow newlines
@@ -357,6 +359,8 @@ def apply_spoken_commands(text: str) -> str:
         # Function replacement — literal symbol, immune to "\\"/"$" escaping.
         out = pat.sub(lambda m, s=sym: s, out)
     # Numbers last: "dollar sign fifty" has to become "$fifty" first.
+    # Whole numbers and dates before digit runs: "at nine oh five" is a time.
+    out = apply_spoken_numbers(out)
     # Digit runs before percent words, which would add "one zero zero" up to 1.
     out = _DIGIT_RUN.sub(_sub_digit_run, out)
     out = _PERCENT_WORDS.sub(_sub_percent_words, out)

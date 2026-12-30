@@ -32,6 +32,8 @@ Pure functions over plain dicts: no Tk, no config object, no network.
 
 import re
 
+from spoken_numbers import apply_spoken_numbers
+
 # A mishearing shorter than this is refused. Two-character patterns ("in",
 # "to", "us") appear inside ordinary speech constantly, and a whole-word match
 # does not save you: "us" is a real word, so a rule mapping it to "US" would
@@ -85,6 +87,9 @@ def _compile(pairs):
     it contains. Returns (regex, {group_name: replacement}) or (None, {}).
     """
     pairs = [(p, r) for p, r in pairs if p]
+    # Numbers reach here already as figures ("form twenty five" -> "form 25"),
+    # so a phrase saved with number words must match both spellings.
+    pairs += [(n, r) for p, r in pairs if (n := apply_spoken_numbers(p)) != p]
     if not pairs:
         return None, {}
     pairs.sort(key=lambda pr: len(pr[0]), reverse=True)

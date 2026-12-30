@@ -262,6 +262,11 @@ class CorpusRegressionTests(unittest.TestCase):
             from spoken_commands import _DIGIT_RUN, _sub_digit_run
             if any(_sub_digit_run(m) != m.group(0) for m in _DIGIT_RUN.finditer(text)):
                 continue
+            # Numbers and dates have their own must-not-fire list in
+            # tests/test_spoken_numbers.py.
+            from spoken_numbers import apply_spoken_numbers
+            if apply_spoken_numbers(text) != text:
+                continue
             if re.search(r"\d\s+times\b|\btimes\s+by\s+\d", text, re.I):
                 continue
             if re.search(r"\b\w+\s+(?:dot|dash|at)\s+\w+", text, re.I):

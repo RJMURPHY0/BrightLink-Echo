@@ -867,6 +867,9 @@ class ParakeetTranscriber:
         text = re.sub(r"(^|[.!?]\s+)[,;\s]+", r"\1", text)  # no comma after sentence start
         text = re.sub(r" {2,}", " ", text)
         text = re.sub(r"\s+([.,!?])", r"\1", text)
+        # Parakeet writes money with no space before it ("costs£250"). Lower
+        # case only, so "US$50" keeps its own spelling.
+        text = re.sub(r"(?<=[a-z,;:])(?=[£$€]\d)", " ", text)
         text = text.strip().lstrip(",;: ")
 
         # Custom vocabulary: canonical casing for exact whole-word matches.

@@ -43,10 +43,8 @@ class PercentAndTimes(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(sc(""), "")
 
-    @unittest.expectedFailure
     def test_decimal_percent_words(self):
-        # BUG found by holiday tests 2026-12-03: "three point five percent"
-        # becomes "three point 5%" instead of "3.5%".
+        # Was "three point 5%" until spoken_numbers.py (found 2026-12-03).
         self.assertEqual(sc("three point five percent"), "3.5%")
 
 
