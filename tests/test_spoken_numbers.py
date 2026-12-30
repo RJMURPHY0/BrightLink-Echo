@@ -60,6 +60,14 @@ class Converts(unittest.TestCase):
             ("from one thirty to two fifteen", "from 1:30 to 2:15"),
         ])
 
+    def test_prices(self):
+        self.check([
+            ("I paid one pound twenty.", "I paid £1.20."),
+            ("two pounds fifty per person", "£2.50 per person"),
+            ("twelve dollars ninety nine each", "$12.99 each"),
+            ("twenty pounds for ten people", "20 pounds for 10 people"),
+        ])
+
     def test_a_pair_is_written_one_way(self):
         self.check([
             ("nine out of ten", "9 out of 10"),
@@ -88,6 +96,9 @@ class LeavesAlone(unittest.TestCase):
             "ten fifteen minutes", "twenty thirty people", "eleven twelve thirteen",
             "eight, nine, ten, eleven", "ten, nine, eight", "five and ten",
             "two or three hundred people", "two to three million",
+            "between two and three hundred people",
+            "a third of May was spent on site",
+            "the twenty first class passengers",
             # round words, decades, sayings
             "a hundred times", "a thousand", "half a million", "a hundred percent",
             "a couple hundred and fifty", "the nineteen eighties",
@@ -105,6 +116,10 @@ class LeavesAlone(unittest.TestCase):
         self.assertEqual(sc("twenty third party apps"), "20 third party apps")
         self.assertEqual(sc("a twenty second clip"), "a 20 second clip")
         self.assertEqual(sc("the twenty second birthday"), "the 22nd birthday")
+        self.assertEqual(sc("the twenty third time I have called"), "the 23rd time I have called")
+        self.assertEqual(sc("my twenty second year in the role"), "my 22nd year in the role")
+        self.assertEqual(sc("The twenty first time was the charm"), "The 21st time was the charm")
+        self.assertEqual(sc("the twenty first time buyers"), "the twenty first time buyers")
 
     def test_running_it_twice_changes_nothing(self):
         for s in ("the twenty first of October at nine thirty", "nine out of ten",
