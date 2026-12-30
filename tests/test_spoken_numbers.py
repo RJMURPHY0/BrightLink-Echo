@@ -27,6 +27,7 @@ class Converts(unittest.TestCase):
     def test_dates(self):
         self.check([
             ("the first of March", "the 1st of March"),
+            ("on the Twenty-First of October", "on the 21st of October"),
             ("October the third", "October the 3rd"),
             ("October third at noon", "October 3rd at noon"),
             ("October the third works for one of them", "October the 3rd works for one of them"),
@@ -135,7 +136,9 @@ class LeavesAlone(unittest.TestCase):
             "a couple hundred and fifty", "the nineteen eighties",
             "twenty twenty vision", "at one point five people left",
             # names
-            "Meet Twenty First Group tomorrow", "twenty five's enough",
+            "Meet Twenty First Group tomorrow", "Twenty First Group is the client",
+            "Twenty One Pilots are on", "One Hundred Acre Wood",
+            "Send it to one hundred Twenty First Avenue", "twenty five's enough",
             "the Twenty One Club", "King Louis the Sixteenth was",
             # digits already there, streets, saints
             "won 2-1. St Mirren next", "21 St James Road", "move 8080 to two places",

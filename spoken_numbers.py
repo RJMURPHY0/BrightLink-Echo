@@ -257,7 +257,10 @@ def _write(n: int) -> str:
 
 
 def _mid_sentence_name(run: str, before: str) -> bool:
-    """"One Hundred Acre Wood", "the Twenty One Club": capitals mid-sentence."""
+    """"One Hundred Acre Wood", "the Twenty One Club": a capital mid-sentence, or
+    on any word after the first ("Twenty One Pilots are on")."""
+    if re.search(r"[ \t-][A-Z]", run):
+        return True
     return run[:1].isupper() and bool(re.search(r"[\w,][ \t]+$", before))
 
 
@@ -297,7 +300,7 @@ def _sub_run(m: "re.Match") -> str:
             if not _SECOND_IS_TIME.match(after):
                 return whole
             fits = False
-        if fits and _mid_sentence_name(run, before) and not _DATE_NEXT.match(after):
+        if fits and _mid_sentence_name(run + tail, before) and not _DATE_NEXT.match(after):
             return whole                            # "Meet Twenty First Group"
         if fits:
             return _suffix(base + _ORDINALS[last])
