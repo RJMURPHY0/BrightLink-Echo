@@ -135,6 +135,63 @@ class PhraseRestartTests(unittest.TestCase):
             self.assertEqual(disfluency.destutter(s), s, s)
 
 
+class RepeatedAttemptTests(unittest.TestCase):
+    """Two or more cut-off goes at one word behind a repeated lead-in."""
+
+    def test_the_reported_sentence(self):
+        # 2026-12-31: typed as "See the toolbo the tool toolbox down."
+        self.assertEqual(
+            disfluency.destutter("See the toolbo the tool toolbox down."),
+            "See the toolbox down.")
+
+    def test_inside_a_longer_dictation(self):
+        self.assertEqual(
+            disfluency.destutter(
+                "from that obviously. See the toolbo the tool toolbox down."),
+            "from that obviously. See the toolbox down.")
+
+    def test_other_shapes(self):
+        for src, want in [
+            ("open the setti the set settings page", "open the settings page"),
+            ("check my calen my cal calendar", "check my calendar"),
+            ("The dashbo the dash dashboard is slow", "The dashboard is slow"),
+            ("go to the toolbo tool the toolbox", "go to the toolbox"),
+            ("the toolbo the toolbo the toolbox", "the toolbox"),
+            ("see the toolbo the tool the Toolbox.", "see the Toolbox."),
+        ]:
+            self.assertEqual(disfluency.destutter(src), want, src)
+
+    def test_real_speech_survives(self):
+        for s in [
+            "the car carpet", "a book bookmark", "for forty people",
+            "the files in inbox", "from yesterday to today",
+            "that will be because of it",
+            "move the car the carpet is dirty",
+            "turn off the water the waterfall pump",
+            # one go only: left alone on purpose
+            "see the toolbo the toolbox",
+            # every go is a real word
+            "the car the care the career of it",
+            # commas make it a list
+            "the toolbo, the tool, toolbox",
+            "the car, the cart, the carton",
+            # capitals are names, not cut-off words
+            "the Sam the Sams the Samsonite case",
+            # different lead-ins
+            "a toolbo the tool toolbox",
+            # no lead-in repeated
+            "see the toolbo tool toolbox",
+            # sentence and line boundaries
+            "the toolbo. The tool toolbox",
+            "the toolbo\nthe tool toolbox",
+            # numbers, acronyms, base and inflected forms
+            "the 10 the 100 1000 rows", "the API the APIs",
+            "the part the parts of it",
+            "no no the answer is no",
+        ]:
+            self.assertEqual(disfluency.destutter(s), s, s)
+
+
 class NeverTouchTests(unittest.TestCase):
     """Real speech that merely resembles a stutter must be returned unchanged."""
 
@@ -261,11 +318,21 @@ class CorpusRegressionTests(unittest.TestCase):
                 continue
             # a deleted run starting at a[i]: find where b resumes
             ok = False
-            for n in range(1, 5):
+            for n in range(1, disfluency._ATTEMPT_SPAN):
                 run = a[i:i + n]
                 if len(run) < n:
                     break
                 repeats = run == a[i - n:i] or run == a[i + n:i + 2 * n]
+                # repeated attempts: dropped goes and lead-ins sit between a
+                # lead-in and the word they were aiming at
+                after = a[i + n:i + n + 1]
+                if (i and after and after == b[j:j + 1]
+                        and a[i - 1] in disfluency._ATTEMPT_LEAD
+                        and all(w == a[i - 1] or after[0].startswith(w)
+                                for w in run)):
+                    i += n
+                    ok = True
+                    break
                 single = n == 1 and (
                     run[0] in disfluency._DUP_COLLAPSE
                     or any(disfluency._is_false_start(run[0], f) for f in a))
