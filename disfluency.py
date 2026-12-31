@@ -35,6 +35,10 @@ Approach (research-backed):
   * PHRASE RESTART — a 2-4 word unfinished phrase said twice in a row ("in the
     in the CRM", "it will it will be"). The first copy is dropped.
 
+  * REPEATED ATTEMPTS: two or more cut-off goes at one word behind a repeated
+    lead-in ("the toolbo the tool toolbox"). Everything between the first
+    lead-in and the finished word is dropped: "the toolbox".
+
 Everything else is left exactly as spoken. In particular:
 
   * A fragment that is itself an ordinary word is never dropped ("the theory",
@@ -148,6 +152,27 @@ does did has have had
 _PHRASE_NEVER_END = frozenset(("and", "or", "nor"))
 _I_FORMS = frozenset(("i", "i'm", "i've", "i'll", "i'd"))
 _PHRASE_MIN, _PHRASE_MAX = 2, 4
+
+# ── Repeated attempts ────────────────────────────────────────────────────────
+# "See the toolbo the tool toolbox": the speaker had two goes at the word before
+# finishing it. No rule above sees this: the goes are not beside the finished
+# word, "tool" is a real word, and no phrase is repeated exactly. All of these
+# must hold before anything is dropped:
+#   * the same determiner or preposition leads in at least twice;
+#   * at least two goes, each a lower-case, unpunctuated strict prefix (3+
+#     letters) of the finished word, and not merely its base form;
+#   * at least one go is not an ordinary word ("toolbo");
+#   * nothing but those lead-ins and goes between the first lead-in and the
+#     finished word, on one line.
+# A single go behind a repeated lead-in ("the toolbo the toolbox") is left
+# alone: without a dictionary it cannot be told from "the water the waterfall".
+_ATTEMPT_LEAD = frozenset("""
+the a an this that these those my your our their his her its
+to of in on for with from at into
+""".split())
+_ATTEMPT_MIN = 3
+# Lead-ins and goes between the first lead-in and the finished word.
+_ATTEMPT_SPAN = 6
 
 # Ordinary words that may look like a fragment of the next word but are complete
 # words in their own right, and so must never be dropped ("the theory", "he
@@ -282,6 +307,41 @@ def _is_phrase_restart(keys: List[str]) -> bool:
     return keys[0] in _PHRASE_LEAD or keys[-1] in _PHRASE_DANGLE
 
 
+def _is_attempt(tok: str, target_key: str) -> bool:
+    """`tok` is a bare lower-case go at `target_key`."""
+    return (len(tok) >= _ATTEMPT_MIN and tok.isalpha() and tok.islower()
+            and len(tok) < len(target_key) and target_key.startswith(tok)
+            and target_key[len(tok):] not in _INFLECTIONS)
+
+
+def _attempts_start(toks: List[str], keys: List[str], end: int) -> int:
+    """For a finished word at `end`, the position of the lead-in that opened the
+    first go at it, or -1 when the words before are not repeated attempts."""
+    target = keys[end]
+    if not target.isalpha():
+        return -1
+    best = -1
+    lead = ""
+    leads = goes = fragments = 0
+    for pos in range(end - 1, max(-1, end - 1 - _ATTEMPT_SPAN), -1):
+        tok = toks[pos]
+        key = keys[pos]
+        if key in _ATTEMPT_LEAD and tok.isalpha() and (not lead or key == lead):
+            lead = key
+            leads += 1
+            # A match starts on a lead-in and has a go straight after it.
+            if (leads >= 2 and goes >= 2 and fragments
+                    and _is_attempt(toks[pos + 1], target)):
+                best = pos
+        elif _is_attempt(tok, target):
+            goes += 1
+            if key not in _COMMON_WORDS:
+                fragments += 1
+        else:
+            break
+    return best
+
+
 def _carry_capital(dropped: str, kept: str) -> str:
     """Move a leading capital from the dropped false-start onto the kept word.
 
@@ -326,11 +386,23 @@ def destutter(text: str, source: str = "") -> str:
     # token still standing (so cascaded stutters — "for for for" — resolve). ──
     final = list(toks)              # mutated only to carry a leading capital
     dropped = set()
+
+    # Repeated attempts go first, on the words as heard: the rules below would
+    # otherwise remove one of the goes ("my cal calendar", "the toolbo the
+    # toolbo") and hide that there were two.
+    keys = [_key(t) for t in toks]
+    for end in range(2, len(toks)):
+        start = _attempts_start(toks, keys, end)
+        if start >= 0 and "\n" not in text[spans[start].start():spans[end].start()]:
+            dropped.update(range(start + 1, end))
+
     last = None                     # index of the last kept token
     # Track consecutive identical keys for the triple+ catchall (Tier 2)
     run_key: str = ""
     run_start: Optional[int] = None  # index of first token in the current run
     for i, tok in enumerate(toks):
+        if i in dropped:
+            continue
         if last is not None and not _ends_sentence(final[last]):
             pk, ck = _key(final[last]), _key(tok)
             if pk and ck and (_is_false_start(pk, ck)
