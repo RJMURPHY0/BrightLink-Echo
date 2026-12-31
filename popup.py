@@ -12,7 +12,7 @@ import ctypes
 import ctypes.wintypes
 import math
 import brand
-from glass import GLASS_ALPHA
+from glass import FROST_ALPHA, GLASS_ALPHA, Frost, colours_around
 import os
 import threading
 import time
@@ -281,9 +281,10 @@ CP = {
     "bg": "#2b2b2b",  # dark-ish grey pill background
     "bg_light": "#3a3a3a",  # slightly lighter for icon/refinement
     "text": "#ffffff",
-    "subtext": "#aaaaaa",
+    "subtext": "#dadada",
     "accent": "#f39200",  # FTC orange
     "accent_hover": "#e08200",
+    "on_accent": "#1a1a1a",  # text on orange: 4.5:1 even with a white page behind
     "divider": "#4a4a4a",
     "btn_bg": "#444444",
     "btn_hover": "#555555",
@@ -508,6 +509,18 @@ _SM_SWAPBUTTON = 23
 _STATUS_PAD_X = 14
 _STATUS_PAD_Y = 10
 
+# The shorter pill (config.compact_pill, off by default: Ryan, 2026-12-31)
+# shows a live recording as the timer and waveform alone. Callers still pass
+# these two texts; _enter_status_mode and set_status_text turn them into "no
+# label" while it is on. Every press opens as "Starting…" and goes live within
+# a frame or two, so there that word is held back _STARTING_LABEL_MS (the bars
+# are grey until then): showing it at once would make the pill open wide and
+# snap narrow on every dictation.
+_LISTENING_TEXT = "Recording"
+_STARTING_TEXT = "Starting…"
+_STARTING_LABEL_MS = 400
+_LABEL_GAP = 12              # between the waveform and a label, when there is one
+
 # The expanded refinement panel dismisses itself after this long with no
 # interaction. Typing in the Ask box, a running AI call, a voice prompt, an
 # in-flight upgrade, or the pointer resting over the panel all count as
@@ -516,6 +529,11 @@ PANEL_IDLE_DISMISS_SECS = 45.0
 
 # How often an open popup checks whether its content changed size (its size
 # is pinned, see FloatingPopup._watch_pinned_size).
+# The colours behind the pop-up are read this long after it lands somewhere new
+# or another window comes to the front (so the page has been drawn), and again
+# this often while it is up (a scroll or a tab change).
+_FROST_SETTLE_S = 0.08
+_FROST_REFRESH_S = 2.0
 _SIZE_WATCH_MS = 50
 # Drift guard (_check_drift): how far (real px) the popup may sit from where it
 # was placed before it is put back, and how many times per mode.
@@ -764,7 +782,27 @@ class _CircleButton(tk.Canvas):
     config = configure
 
 
+def timer_text(elapsed: float) -> str:
+    """How long the recording has run, with nothing in front of it that is
+    still zero (Ryan, 2026-12-31): 42s, then 1:05, 12:30, 1:02:03."""
+    total = max(0, int(elapsed))
+    hours, mins, secs = total // 3600, total // 60 % 60, total % 60
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    if mins:
+        return f"{mins}:{secs:02d}"
+    return f"{secs}s"
+
+
 class FloatingPopup:
+    _frost = None         # colour wash behind the pop-up (glass.Frost)
+    _frost_key = None     # (where the pop-up is, front window) last seen
+    _frost_due = 0.0      # when to read the colours next (monotonic)
+    _frost_busy = False   # a reading is running
+    _frost_new = None     # (key, colours) read, waiting for the Tk thread
+    _compact = False      # shorter pill: no "Recording" word (set_compact)
+    _timer_chars = 0      # width the timer has reserved, in characters
+
     def __init__(self):
         self.root: Optional[tk.Toplevel] = None
 
@@ -805,6 +843,7 @@ class FloatingPopup:
         self._refine_prompt_spoken: bool = False
         self._popup_hwnd: int = 0
         self._popup_height: str = "low"  # "low" | "medium" | "high" — vertical placement of the fixed popup
+        self._pill_starting = False         # recording pill is up, mic not proven live yet
         self._popup_offset: int = _POPUP_OFFSET_DEFAULT  # px lifted above the popup_height baseline (reset to default when the pill is dropped in a slot)
         self._popup_align: str = "centre"  # "left" | "centre" | "right": horizontal placement (set by dragging the pill)
         self._drag: Optional[dict] = None   # live drag-to-move state (see _drag_press)
@@ -881,6 +920,11 @@ class FloatingPopup:
         change under a badge the user is currently looking at."""
         self._dismiss_on_key = bool(value)
 
+    def set_compact(self, value) -> None:
+        """The shorter pill: timer and bars only, without the word
+        "Recording". Applies from the next recording."""
+        self._compact = bool(value)
+
     def set_capture_hidden(self, value) -> None:
         """Exclude (or re-include) the popup in screenshots and screen
         recordings. Safe to call before initialize() — applied on creation."""
@@ -903,6 +947,8 @@ class FloatingPopup:
             ov = getattr(self, "_drag_ov", None)
             if ov is not None:
                 children.append(ov[2])
+            if self._frost is not None and self._frost.hwnd:
+                children.append(self._frost.hwnd)
             for child in children:
                 hw = (ctypes.windll.user32.GetAncestor(child, 2) or child
                       if child else 0)
@@ -983,16 +1029,20 @@ class FloatingPopup:
         self.root.after(0, _schedule)
 
     def set_status_text(self, text: str) -> None:
-        """Update the status pill label in place, no re-layout. Used to flip
-        the honest 'Starting…' cue to 'Recording' once the mic stream is
-        proven live. No-op outside status mode, and in caption mode, where
-        the label is deliberately empty (the caption bar is the cue there)."""
+        """Update the status pill label in place. "Recording" means the mic
+        stream is proven live; on the shorter pill the bars turn orange and a
+        late 'Starting…' goes instead. No-op outside status mode. Only
+        replaces a label that is already showing (in caption mode and on the
+        shorter pill a recording's label is deliberately empty)."""
         if not self.root:
             return
 
         def _apply() -> None:
             if self._mode != "status":
                 return
+            live = text == _LISTENING_TEXT
+            if live:
+                self._pill_starting = False
             # A live "Mic failed" is only cleared by set_mic_failed(False),
             # never by a late "Recording" flip.
             if getattr(self, "_mic_failed_shown", False):
@@ -1000,14 +1050,15 @@ class FloatingPopup:
             try:
                 if self._status_label.cget("text"):
                     with self._pill_edit():
-                        self._status_label.configure(text=text)
+                        self._set_pill_label(
+                            "" if live and self._compact else text)
             except tk.TclError:
                 pass
 
         self.root.after(0, _apply)
 
     def set_mic_failed(self, failed: bool, text: str = "Mic failed") -> None:
-        """Flip the recording pill between "Recording" and a red "Mic failed"
+        """Flip the recording pill to a red "Mic failed", or back again,
         while the user holds the key (mic_health decides). Flips back when
         audio returns. No-op outside status mode. Safe from any thread."""
         if not self.root:
@@ -1020,13 +1071,14 @@ class FloatingPopup:
                 if failed:
                     label = text
                 else:
-                    # Caption mode keeps its label empty (the caption bar is
-                    # the cue there).
-                    label = "" if self._captions_enabled else "Recording"
+                    self._pill_starting = False
+                    # Caption mode and the shorter pill keep it empty.
+                    label = ("" if self._captions_enabled or self._compact
+                             else _LISTENING_TEXT)
                 with self._pill_edit():
                     self._status_label.configure(
-                        text=label,
                         fg=CP["error"] if failed else CP["subtext"])
+                    self._set_pill_label(label)
                 self._mic_failed_shown = failed
             except tk.TclError:
                 pass
@@ -1037,7 +1089,7 @@ class FloatingPopup:
                          cursor_y: int = 0, text: str = "Mic failed",
                          ms: int = 2600) -> None:
         """The press could not open any microphone: show a red "Mic failed"
-        pill instead of "Recording", then hide it."""
+        pill instead of the recording one, then hide it."""
         # Set before anything is queued: the app goes idle right after this
         # and must not hide the pill it is showing (holding_mic_failed).
         self._mic_failed_until = time.time() + ms / 1000.0
@@ -1160,6 +1212,11 @@ class FloatingPopup:
         pill = self._make_window(main_root, real_px=True)
         main = self._make_window(main_root, real_px=False)
         self._windows = {"pill": pill, "main": main}
+        with _RealPixels():
+            self._frost = Frost()
+        if self._frost.hwnd:
+            for win, _hwnd in (pill, main):
+                win.attributes("-alpha", FROST_ALPHA)
 
         self.root, self._popup_hwnd = pill
         self._popup_top_hwnd = 0
@@ -1249,6 +1306,8 @@ class FloatingPopup:
             self.root.withdraw()
         except tk.TclError:
             pass
+        if self._frost is not None:
+            self._frost.hide()
         self.root, self._popup_hwnd = win, hwnd
         self._popup_top_hwnd = 0
         self._last_geometry = ""
@@ -1483,6 +1542,59 @@ class FloatingPopup:
             u32.SetWindowPos(h, _HWND_TOP, 0, 0, 0, 0, flags)
         except Exception:
             pass
+        self._sync_frost()
+
+    def _sync_frost(self) -> None:
+        """Keep the colour wash exactly behind the pop-up, or hidden with it.
+        Called wherever the pop-up is shown, moved, raised or hidden; the size
+        watch repeats it while anything is up."""
+        frost = self._frost
+        if frost is None or not frost.hwnd:
+            return
+        try:
+            if self._mode is None or not self.root.winfo_ismapped():
+                frost.hide()
+                return
+            new, self._frost_new = self._frost_new, None
+            if new is not None and new[0] == self._frost_key:
+                frost.set_colours(new[1])
+            with _RealPixels():
+                frost.follow(self._top_hwnd())
+            self._read_frost_colours()
+        except Exception as exc:
+            pos_log(f"colour wash behind the pop-up failed: {exc!r}")
+
+    def _read_frost_colours(self) -> None:
+        """Read the page's colours again if it is time to. On its own thread:
+        reading the screen can wait a whole frame, and this runs during a key
+        press."""
+        now = time.monotonic()
+        box = real_window_rect(self._top_hwnd())
+        mon = getattr(self, "_last_overlay", None)
+        if box is None or mon is None or self._dragging():
+            return
+        key = (box, _monitor_user32().GetForegroundWindow())
+        if key != self._frost_key:
+            self._frost_key = key
+            self._frost_due = now + _FROST_SETTLE_S
+        if now < self._frost_due or self._frost_busy:
+            return
+        self._frost_due = now + _FROST_REFRESH_S
+        self._frost_busy = True
+        work = mon.work
+
+        def _read() -> None:
+            got = None
+            try:
+                with _RealPixels():
+                    got = colours_around(box, work)
+            except Exception as exc:
+                pos_log(f"reading the page's colours failed: {exc!r}")
+            # Picked up by the next _sync_frost (the size watch, 50 ms).
+            self._frost_new = (key, got)
+            self._frost_busy = False
+
+        threading.Thread(target=_read, daemon=True, name="glass-colours").start()
 
     def _keep_on_top(self) -> None:
         """Re-assert Z-order for as long as anything is on screen. One pass at
@@ -1612,6 +1724,13 @@ class FloatingPopup:
             fg=CP["text"],
             bg=CP["bg"],
             font=("Consolas", 13, "bold"),
+            # No inner margin: on the shorter pill it put the timer further
+            # from the left edge than the bars are from the right one. With a
+            # word at the other end the row's padding gives it back.
+            bd=0,
+            padx=0,
+            # Right-aligned in a reserved width, so 9s to 10s moves nothing.
+            anchor="e",
         )
         # NOT packed here — packed on demand in _enter_status_mode
 
@@ -1627,7 +1746,7 @@ class FloatingPopup:
         self._bar_ids: list[int] = []
         self._draw_bars_initial()
 
-        # Status text label  "Recording…" / "Transcribing…"
+        # Status text label  "Recording" / "Transcribing…" / "Mic failed"
         self._status_label = tk.Label(
             row,
             text="",
@@ -1635,8 +1754,7 @@ class FloatingPopup:
             bg=CP["bg"],
             font=("Segoe UI", 11, "bold"),
         )
-        # Packed at build time — always visible in the status row
-        self._status_label.pack(side="left")
+        # Not packed here: _set_pill_label packs it only while it has text
 
         # ── Live-caption bar ────────────────────────────────────────────────
         # When live captions are on, the waveform stays on top and this bar is
@@ -1821,6 +1939,7 @@ class FloatingPopup:
                             _monitor_user32().MoveWindow(d["top"], nx, ny, w, h, 1)
                 except Exception as exc:
                     pos_log(f"drag move failed: {exc!r}")
+                self._sync_frost()
                 self._drag_highlight(nx + w // 2, ny + h // 2)
         self._drag_schedule()
 
@@ -2118,10 +2237,12 @@ class FloatingPopup:
             # 25fps was ~500 no-op Tcl round-trips a second on the UI thread.
             # A failed mic shows flat grey bars: no fake idle motion that
             # would look like it is still listening.
+            # Grey too until the mic is proven live, then orange.
             failed = getattr(self, "_mic_failed_shown", False)
-            want = "failed" if failed else "active"
+            grey = failed or getattr(self, "_pill_starting", False)
+            want = "grey" if grey else "active"
             if getattr(self, "_bars_active", False) != want:
-                fill = CP["bar_idle"] if failed else CP["bar_active"]
+                fill = CP["bar_idle"] if grey else CP["bar_active"]
                 for bid in self._bar_ids:
                     self._wave_canvas.itemconfigure(bid, fill=fill)
                 self._bars_active = want
@@ -2153,10 +2274,7 @@ class FloatingPopup:
 
             # Update timer
             if self._rec_start is not None:
-                elapsed = time.time() - self._rec_start
-                mins = int(elapsed) // 60
-                secs = elapsed % 60
-                self._timer_var.set(f"{mins:02d}:{secs:04.1f}")
+                self._set_timer(time.time() - self._rec_start)
 
         except Exception:
             pass  # never let a single-frame error kill the animation loop
@@ -2247,7 +2365,7 @@ class FloatingPopup:
         self._inserted_badge = tk.Label(
             top,
             text="  ✓ Inserted  ",
-            fg=CP["bg"],
+            fg=CP["on_accent"],
             bg=CP["accent"],
             font=("Segoe UI", 9, "bold"),
             padx=4,
@@ -2262,7 +2380,7 @@ class FloatingPopup:
             font=("Segoe UI", 9, "bold"), padx=10, pady=4, radius=3,
         )
         insert_btn.pack(side="left", padx=(0, 10))
-        insert_btn.bind("<Enter>", lambda _e: insert_btn.configure(bg=CP["accent"], fg=CP["bg"]))
+        insert_btn.bind("<Enter>", lambda _e: insert_btn.configure(bg=CP["accent"], fg=CP["on_accent"]))
         insert_btn.bind("<Leave>", lambda _e: insert_btn.configure(bg=CP["btn_bg"], fg=CP["text"]))
 
         for label, mode in [
@@ -2365,7 +2483,7 @@ class FloatingPopup:
 
         ask_btn = RoundedButton(
             ask_row, text="✦ Ask", command=self._run_ai_custom,
-            fg=CP["bg"], fill=CP["accent"],
+            fg=CP["on_accent"], fill=CP["accent"],
             font=("Segoe UI", 10, "bold"), padx=12, pady=6, radius=3,
         )
         ask_btn.pack(side="left")
@@ -2426,7 +2544,7 @@ class FloatingPopup:
 
         replace = RoundedButton(
             btn_row, text="↩  Replace & Close", command=self._do_replace,
-            fg=CP["bg"], fill=CP["accent"],
+            fg=CP["on_accent"], fill=CP["accent"],
             font=("Segoe UI", 10, "bold"), padx=12, pady=6,
         )
         replace.pack(side="left")
@@ -2439,7 +2557,7 @@ class FloatingPopup:
             font=("Segoe UI", 10, "bold"), padx=12, pady=6,
         )
         insert_result_btn.pack(side="left", padx=(8, 0))
-        insert_result_btn.bind("<Enter>", lambda _e: insert_result_btn.configure(bg=CP["accent"], fg=CP["bg"]))
+        insert_result_btn.bind("<Enter>", lambda _e: insert_result_btn.configure(bg=CP["accent"], fg=CP["on_accent"]))
         insert_result_btn.bind("<Leave>", lambda _e: insert_result_btn.configure(bg=CP["btn_bg"], fg=CP["text"]))
 
         self.root.bind("<Escape>", lambda _e: self._do_hide())
@@ -2463,6 +2581,45 @@ class FloatingPopup:
         for frame in (self._icon_frame, self._refine_frame):
             frame.pack_forget()
 
+    def _set_timer(self, elapsed: float) -> None:
+        """Show the running time. The label's width only changes when the time
+        gains a digit group (at 1:00, 10:00, 1:00:00), and that re-lays the
+        row out, so it goes through _pill_edit; the size watch then
+        re-centres the pill."""
+        text = timer_text(elapsed)
+        chars = max(3, len(text))
+        if chars != self._timer_chars:
+            with self._pill_edit():
+                self._timer_lbl.configure(width=chars)
+                self._timer_var.set(text)
+            self._timer_chars = chars
+        elif text != self._timer_var.get():
+            self._timer_var.set(text)
+
+    def _set_pill_label(self, text: str) -> None:
+        """Set the pill's label, taking it out of the row when it is empty: an
+        empty label still claims its margins, which would leave the pill
+        lopsided. Call inside _pill_edit."""
+        self._status_label.configure(text=text)
+        if text:
+            gap = _LABEL_GAP if self._rec_start is not None else 0
+            self._status_label.pack(side="left", padx=(gap, 0))
+        else:
+            self._status_label.pack_forget()
+
+    def _label_slow_start(self, stamp: float) -> None:
+        """The mic is still not live _STARTING_LABEL_MS after the pill opened:
+        say so in words."""
+        if (self._mode != "status" or self._status_entered != stamp
+                or not self._pill_starting or self._mic_failed_shown
+                or self._captions_enabled):
+            return
+        try:
+            with self._pill_edit():
+                self._set_pill_label(_STARTING_TEXT)
+        except tk.TclError:
+            pass
+
     def _enter_status_mode(self, text: str, recording: bool = False) -> None:
         self._use_window("pill")
         self._set_no_activate(True)
@@ -2478,11 +2635,14 @@ class FloatingPopup:
             # (a quick retry must still be hidden when it goes idle).
             self._status_label.configure(fg=CP["subtext"])
             self._mic_failed_shown = False
+            self._pill_starting = (recording and self._compact
+                                   and text == _STARTING_TEXT)
             if recording:
                 self._mic_failed_until = 0.0
             # Always remove timer/canvas/caption from pack order first so we control placement
             self._timer_lbl.pack_forget()
             self._wave_canvas.pack_forget()
+            self._status_label.pack_forget()
             self._caption_wrap.pack_forget()
 
             if recording and self._captions_enabled:
@@ -2491,31 +2651,37 @@ class FloatingPopup:
                 # and reads naturally rightward, wrapping down to CAPTION_MAX_LINES
                 # before scrolling.
                 self._draw_bars_initial()  # fresh bars every session
-                self._timer_var.set("00:00.0")
+                self._set_timer(0)
                 self._rec_start = time.time()
-                self._timer_lbl.pack(side="left", before=self._status_label, padx=(0, 12))
+                self._timer_lbl.pack(side="left", padx=(0, 15))
                 # expand=True centres the waveform in the remaining row width so it
                 # sits top-middle above the caption text.
-                self._wave_canvas.pack(side="left", before=self._status_label,
-                                       expand=True)
-                self._status_label.configure(text="")
+                self._wave_canvas.pack(side="left", expand=True)
+                self._set_pill_label("")
                 self._reset_caption_widget("Listening…")
                 self._caption_wrap.pack(side="top", anchor="w", pady=(10, 0))
                 # The waveform loop drives the timer and keeps _last_activity fresh.
                 self._start_waveform()
             elif recording:
-                # Correct order: timer | waveform | label
+                # Timer | waveform | label; the shorter pill has a label only
+                # when there is something to say (see _LISTENING_TEXT).
                 self._draw_bars_initial()  # fresh bars every session
-                self._timer_var.set("00:00.0")
+                self._set_timer(0)
                 self._rec_start = time.time()
-                self._timer_lbl.pack(side="left", before=self._status_label, padx=(0, 12))
-                self._wave_canvas.pack(side="left", before=self._status_label, padx=(0, 12))
-                self._status_label.configure(text=text)
+                self._timer_lbl.pack(side="left",
+                                     padx=(0 if self._compact else 3, 15))
+                self._wave_canvas.pack(side="left")
+                self._set_pill_label(
+                    "" if self._compact
+                    and text in (_LISTENING_TEXT, _STARTING_TEXT) else text)
+                if self._pill_starting:
+                    self.root.after(_STARTING_LABEL_MS, self._label_slow_start,
+                                    self._status_entered)
                 self._start_waveform()
             else:
                 # Transcribing — just the label, no timer or waveform
                 self._rec_start = None
-                self._status_label.configure(text=text)
+                self._set_pill_label(text)
 
             # Placed at the corner, never packed: a packed frame is re-laid
             # out by Tk when Windows reports the pill's new size, and that
@@ -2773,7 +2939,7 @@ class FloatingPopup:
     def _refresh_insert_status(self) -> None:
         if self._inserted_ok:
             self._inserted_badge.configure(
-                text="  ✓ Inserted  ", fg=CP["bg"], bg=CP["accent"]
+                text="  ✓ Inserted  ", fg=CP["on_accent"], bg=CP["accent"]
             )
         else:
             self._inserted_badge.configure(
@@ -3031,6 +3197,8 @@ class FloatingPopup:
                     win.withdraw()
                 except tk.TclError:
                     pass
+        if self._frost is not None:
+            self._frost.hide()
 
     def clear_upgrading(self, session: int = 0) -> None:
         """Upgrade finished with nothing better to offer — stop showing
@@ -3142,7 +3310,7 @@ class FloatingPopup:
         self._voice_drop = 0
         self._voice_written_words = 0
         self._voice_last = None
-        self._mic_btn.configure(text="⏹", fg=CP["bg"], bg=CP["accent"])
+        self._mic_btn.configure(text="⏹", fg=CP["on_accent"], bg=CP["accent"])
         self._ai_status.configure(text="🔴  Recording…  click ⏹ to stop")
         self._ai_status.pack(anchor="w")
         self._start_mic_pulse()
@@ -3223,7 +3391,7 @@ class FloatingPopup:
         if not self._mic_recording:
             return
         if self._mic_pulse_on:
-            self._mic_btn.configure(fg=CP["bg"], bg=CP["accent"])
+            self._mic_btn.configure(fg=CP["on_accent"], bg=CP["accent"])
         else:
             self._mic_btn.configure(fg=CP["accent"], bg=CP["mic_bg"])
         self._mic_pulse_on = not self._mic_pulse_on
@@ -3781,6 +3949,7 @@ class FloatingPopup:
         # back if anything moves it afterwards (_check_drift).
         self._note_placed()
         self._start_size_watch()
+        self._sync_frost()
 
         # Moving or resizing a MAPPED overrideredirect window lets Windows blit
         # the old pixels into the new spot, which is the ghosted/half-drawn pill.
@@ -3830,6 +3999,7 @@ class FloatingPopup:
                     self._reposition(cx, cy, near_cursor=near)
                 self._heal_pill_layout()
             self._check_drift()
+            self._sync_frost()
             self.root.after(_SIZE_WATCH_MS, self._watch_pinned_size)
         except tk.TclError:
             self._size_watch_on = False

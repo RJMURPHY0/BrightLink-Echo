@@ -228,6 +228,7 @@ class Config:
     popup_align: str = "centre"  # Horizontal placement of the fixed popup: "left" | "centre" (default) | "right"; the ◂ ▸ arrows on the recording pill move it and it sticks. This shipped default is the first-install position for every user
     show_pill_arrows: bool = True  # RETIRED (v1.8.61): the pill is moved by dragging and has no arrows. Kept so older config.json files still load; nothing reads it
     badge_dismiss_on_key: bool = True  # The post-dictation ✓ badge disappears the moment you press any key (modifiers and auto-repeat excluded); off = it stays until its timeout, the ✕, or you switch app
+    compact_pill: bool = False  # Shorter recording pill: the timer and the moving bars only, without the word "Recording"
     hide_popup_in_screenshots: bool = False  # Exclude the pill/badge/refine panel from screenshots and screen recordings (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE; needs Win10 2004+, silently stays visible on older builds)
     impact_range: str = "all"  # "Your impact" window (dropdown scopes ALL three cards + words): see IMPACT_RANGES, or a custom span. Default 'all' = lifetime, the impressive first-impression figure
     trim_silence: bool = True  # Drop fully-silent committed chunks (no words transcribed) from the stored clip to save local disk

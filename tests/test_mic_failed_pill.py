@@ -1,4 +1,4 @@
-"""The pill says "Mic failed" instead of "Recording" when the mic is dead.
+"""The recording pill says "Mic failed" when the mic is dead.
 
 Ryan (24 Nov 2026): "if somebody's microphone stops working, when you then
 press Alt V ... instead of saying recording, it should be like failed".
@@ -217,6 +217,7 @@ class PillLabel(unittest.TestCase):
         p.root = _Root()
         p._mode = mode
         p._captions_enabled = False
+        p._rec_start = 1.0
         p._status_label = mock.Mock()
         p._status_label.cget.return_value = "Recording"
         p._pill_edit = mock.MagicMock()
@@ -225,11 +226,36 @@ class PillLabel(unittest.TestCase):
     def test_failed_is_red_and_back_is_recording(self):
         p, pm = self._popup()
         p.set_mic_failed(True)
-        p._status_label.configure.assert_called_with(text="Mic failed",
-                                                     fg=pm.CP["error"])
+        p._status_label.configure.assert_has_calls(
+            [mock.call(fg=pm.CP["error"]), mock.call(text="Mic failed")])
         p.set_mic_failed(False)
-        p._status_label.configure.assert_called_with(text="Recording",
-                                                     fg=pm.CP["subtext"])
+        p._status_label.configure.assert_called_with(text="Recording")
+
+    def test_shorter_pill_failed_is_red_and_back_drops_the_label(self):
+        p, pm = self._popup()
+        p.set_compact(True)
+        p.set_mic_failed(True)
+        p._status_label.configure.assert_has_calls(
+            [mock.call(fg=pm.CP["error"]), mock.call(text="Mic failed")])
+        p._status_label.pack.assert_called_once()
+        p._status_label.configure.reset_mock()
+        p.set_mic_failed(False)
+        p._status_label.configure.assert_has_calls(
+            [mock.call(fg=pm.CP["subtext"]), mock.call(text="")])
+        p._status_label.pack_forget.assert_called_once()
+
+    def test_bars_are_not_left_grey_after_a_failure_clears(self):
+        # The mic came live while "Mic failed" was up: when it clears, the
+        # pill must not still think the mic is starting.
+        p, _ = self._popup()
+        p._pill_starting = True
+        p.set_mic_failed(True)
+        p.set_status_text("Recording")
+        self.assertFalse(p._pill_starting)
+
+        p._pill_starting = True
+        p.set_mic_failed(False)
+        self.assertFalse(p._pill_starting)
 
     def test_late_recording_flip_never_hides_a_failure(self):
         p, _ = self._popup()

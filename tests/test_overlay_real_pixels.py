@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import glass
 import popup as popup_mod
 from popup import FloatingPopup, OverlayMonitor
 
@@ -245,6 +246,7 @@ class LivePopupPlacementTests(_LiveBase):
         p.initialize(master)
         for win, _h in p._windows.values():
             self.addCleanup(win.destroy)
+        self.addCleanup(p._frost.destroy)
         return p
 
     def _show_at(self, master, p, cx, cy):
@@ -290,7 +292,7 @@ class LivePopupPlacementTests(_LiveBase):
         l, t, r, b = _scaled_monitors()[-1]
         cx, cy = (l + r) // 2, (t + b) // 2
         self._show_at(master, p, cx, cy)
-        p._status_label.configure(text="Recording a much longer status line")
+        p._set_pill_label("A much longer status line")
         import time as _t
         deadline = _t.time() + 2.0
         with mock.patch.object(popup_mod, "pos_log"):
@@ -302,6 +304,154 @@ class LivePopupPlacementTests(_LiveBase):
         size = p._content_size()
         self._assert_bottom_centre(popup_mod.real_window_rect(hwnd),
                                    popup_mod.overlay_monitor(cx, cy), size)
+        p._do_hide()
+
+    def _rect(self, p):
+        hwnd = ctypes.WinDLL("user32").GetAncestor(W.HWND(p._popup_hwnd), 2)
+        return popup_mod.real_window_rect(hwnd)
+
+    def _assert_margins_even(self, p, last):
+        """The row's first and last pieces sit the same distance from the
+        pill's two edges, and the pill is exactly as wide as they need."""
+        with popup_mod._RealPixels():
+            width = p._status_frame.winfo_width()
+            left = p._status_frame.winfo_x() + p._status_row.winfo_x() \
+                + p._timer_lbl.winfo_x()
+            right = width - (p._status_row.winfo_x() + last.winfo_x()
+                             + last.winfo_width())
+        self.assertEqual(left, right, "margins differ")
+        self.assertEqual(width, self._rect(p)[2] - self._rect(p)[0])
+
+    def test_the_word_stays_unless_the_shorter_pill_is_on(self):
+        master = self._master()
+        p = self._popup(master)
+        l, t, r, b = _scaled_monitors()[-1]
+        cx, cy = (l + r) // 2, (t + b) // 2
+        wide = self._show_at(master, p, cx, cy)
+        self.assertEqual("Recording", p._status_label.cget("text"))
+        self.assertTrue(p._status_label.winfo_ismapped())
+        p.set_compact(True)
+        slim = self._show_at(master, p, cx, cy)
+        self.assertFalse(p._status_label.winfo_ismapped())
+        self.assertLess(slim[2] - slim[0], wide[2] - wide[0])
+        p._do_hide()
+
+    def test_stays_centred_and_whole_as_the_timer_grows(self):
+        master = self._master()
+        p = self._popup(master)
+        l, t, r, b = _scaled_monitors()[-1]
+        cx, cy = (l + r) // 2, (t + b) // 2
+        mon = popup_mod.overlay_monitor(cx, cy)
+        self._show_at(master, p, cx, cy)
+        import time as _t
+        with mock.patch.object(popup_mod, "pos_log"):
+            for secs, shown in ((9, "9s"), (42, "42s"), (65, "1:05"),
+                                (750, "12:30"), (3723, "1:02:03")):
+                with self.subTest(secs=secs):
+                    p._rec_start = _t.time() - secs - 0.2
+                    self._pump(master, 0.3)
+                    self.assertEqual(shown, p._timer_var.get())
+                    self._assert_bottom_centre(self._rect(p), mon,
+                                               p._content_size())
+                    self.assertEqual([], _pill_pieces_off(p))
+        p._do_hide()
+
+    def test_the_colour_wash_sits_exactly_behind_and_goes_with_the_pill(self):
+        master = self._master()
+        p = self._popup(master)
+        if not p._frost.hwnd:
+            self.skipTest("no layered window on this Windows")
+        l, t, r, b = _scaled_monitors()[-1]
+        got = self._show_at(master, p, (l + r) // 2, (t + b) // 2)
+        u32 = p._frost._u32
+        self.assertTrue(u32.IsWindowVisible(p._frost.hwnd))
+        self.assertEqual(got, popup_mod.real_window_rect(p._frost.hwnd))
+        self.assertEqual(p._frost.hwnd, u32.GetWindow(p._top_hwnd(), 2))
+        self._pump(master, 0.4)
+        # The tests' hidden desktop has no screen to read: solid look then.
+        with popup_mod._RealPixels():
+            readable = glass.colours_around(got, p._last_overlay.work)
+        (self.assertNotEqual if readable else self.assertEqual)(
+            glass._PLAIN, p._frost._colours)
+        p._do_hide()
+        self.assertFalse(u32.IsWindowVisible(p._frost.hwnd))
+
+    def test_live_recording_has_no_word_and_even_margins(self):
+        master = self._master()
+        p = self._popup(master)
+        p.set_compact(True)
+        for (l, t, r, b) in _scaled_monitors():
+            cx, cy = (l + r) // 2, (t + b) // 2
+            with self.subTest(monitor=(l, t, r, b)):
+                self._show_at(master, p, cx, cy)
+                self.assertFalse(p._status_label.winfo_ismapped())
+                self._assert_margins_even(p, p._wave_canvas)
+        p._do_hide()
+
+    def test_every_press_opens_at_its_final_width(self):
+        # Each press opens as "Starting" and goes live a moment later. The
+        # pill must not open wide and snap narrow.
+        master = self._master()
+        p = self._popup(master)
+        p.set_compact(True)
+        l, t, r, b = _scaled_monitors()[-1]
+        with mock.patch.object(popup_mod, "pos_log"):
+            p.show_status("Starting…", recording=True,
+                          cursor_x=(l + r) // 2, cursor_y=(t + b) // 2)
+            self._pump(master, 0.1)
+            before = self._rect(p)
+            p.set_status_text("Recording")
+            self._pump(master, 0.5)   # past the slow-start label's delay
+        self.assertEqual(before, self._rect(p))
+        self.assertFalse(p._status_label.winfo_ismapped())
+        p._do_hide()
+
+    def test_stays_centred_as_a_label_comes_and_goes(self):
+        # Slow mic ("Starting" in words), then live, failed, live again.
+        master = self._master()
+        p = self._popup(master)
+        p.set_compact(True)
+        l, t, r, b = _scaled_monitors()[-1]
+        cx, cy = (l + r) // 2, (t + b) // 2
+        mon = popup_mod.overlay_monitor(cx, cy)
+        with mock.patch.object(popup_mod, "pos_log"):
+            p.show_status("Starting…", recording=True, cursor_x=cx, cursor_y=cy)
+            self._pump(master, 0.6)
+            self.assertEqual("Starting…", p._status_label.cget("text"))
+            for step in (lambda: None,
+                         lambda: p.set_status_text("Recording"),
+                         lambda: p.set_mic_failed(True),
+                         lambda: p.set_mic_failed(False)):
+                step()
+                self._pump(master, 0.2)
+                self._assert_bottom_centre(self._rect(p), mon, p._content_size())
+                self.assertEqual([], _pill_pieces_off(p))
+        self.assertFalse(p._status_label.winfo_ismapped())
+        p._do_hide()
+
+    def test_lands_true_in_every_drop_slot(self):
+        # Centre slots are centred and side slots keep one gap from the edge,
+        # at the pill's own (narrower) width.
+        master = self._master()
+        p = self._popup(master)
+        for (l, t, r, b) in _scaled_monitors():
+            cx, cy = (l + r) // 2, (t + b) // 2
+            mon = popup_mod.overlay_monitor(cx, cy)
+            wl, _wt, wr, _wb = mon.work
+            gaps = set()
+            for key in p._drag_slot_keys(56):
+                p._popup_align, p._popup_height, p._popup_offset = key
+                with self.subTest(monitor=(l, t, r, b), slot=key):
+                    got = self._show_at(master, p, cx, cy)
+                    self.assertEqual(p._content_size(),
+                                     (got[2] - got[0], got[3] - got[1]))
+                    if key[0] == "centre":
+                        self.assertLessEqual(
+                            abs((got[0] - wl) - (wr - got[2])), 1)
+                    else:
+                        gaps.add(got[0] - wl if key[0] == "left"
+                                 else wr - got[2])
+            self.assertEqual(1, len(gaps), gaps)
         p._do_hide()
 
     def _pump(self, master, secs):

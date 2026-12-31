@@ -10440,6 +10440,9 @@ class AppWindow:
         _toggle_card("badge_dismiss_on_key", "Dismiss the Badge on Any Key",
                      "The badge clears as soon as you press a key.",
                      True, icon="keyboard")
+        _toggle_card("compact_pill", "Shorter Recording Pill",
+                     "Just the timer and bars, no words.",
+                     False, icon="mic")
         _toggle_card("hide_popup_in_screenshots", "Hide Popup in Screenshots",
                      "Keeps the pill out of screenshots and recordings.",
                      False, icon="camera")

@@ -70,7 +70,8 @@ SYNCED_SETTINGS = (
     "homophone_fix", "auto_lists", "email_format", "auto_paragraphs",
     # Display & feedback
     "live_captions", "live_inject", "show_popup",
-    "badge_dismiss_on_key", "hide_popup_in_screenshots", "sound_feedback",
+    "badge_dismiss_on_key", "compact_pill", "hide_popup_in_screenshots",
+    "sound_feedback",
     # Injection & recording
     "trailing_space", "auto_enter", "copy_to_clipboard",
     "trim_silence", "toggle_timeout", "max_recording_duration",

@@ -466,6 +466,7 @@ class WhisperFlowApp:
         self.popup.set_popup_align(getattr(self.config, "popup_align", "centre"))
         self.popup.set_badge_dismiss_on_key(
             getattr(self.config, "badge_dismiss_on_key", True))
+        self.popup.set_compact(getattr(self.config, "compact_pill", False))
         self.popup.set_capture_hidden(
             getattr(self.config, "hide_popup_in_screenshots", False))
         # The ▴▾ ◂ ▸ arrows on the pill save their nudge through the normal
@@ -2477,6 +2478,8 @@ class WhisperFlowApp:
             self.popup.set_popup_align(value)
         elif key == "badge_dismiss_on_key":
             self.popup.set_badge_dismiss_on_key(value)
+        elif key == "compact_pill":
+            self.popup.set_compact(value)
         elif key == "hide_popup_in_screenshots":
             self.popup.set_capture_hidden(value)
         elif key == "openrouter_model":
