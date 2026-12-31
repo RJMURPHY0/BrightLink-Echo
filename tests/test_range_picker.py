@@ -114,6 +114,7 @@ class _Host:
         else:
             self.panel.pack_forget()
             self.section.pack(fill="x")
+            paint()
 
 
 def _picker(test, **kw):
@@ -384,6 +385,47 @@ class InWindowTests(unittest.TestCase):
         Dropdown.close_all()
         self.assertIsNone(self.p._menu)
         self.assertEqual(self.host.section.winfo_manager(), "pack")
+
+
+class CloseIsOneFrameTests(unittest.TestCase):
+    """The button used to lose its open outline one frame after the cards
+    came back: it was repainted after the covered change (2026-12-31)."""
+
+    def test_the_button_is_painted_only_inside_the_hosts_change(self):
+        _root, host, _var, p = _picker(self)
+        p.open()
+        inside, seen = [], []
+        real = p._on_toggle
+
+        def toggle(show, paint):
+            inside.append(1)
+            real(show, paint)
+            inside.pop()
+        p._on_toggle = toggle
+        p._paint = lambda: seen.append((bool(inside), p._menu))
+        p.close()
+        self.assertEqual([(True, None)], seen)
+
+    def test_the_window_paints_the_button_before_the_cover_drops(self):
+        from app_window import AppWindow
+        win = AppWindow.__new__(AppWindow)
+        inside, painted = [], []
+
+        class _W:
+            def __getattr__(self, _n):
+                return lambda *a, **k: None
+        win._impact_range_panel = _W()
+        win._impact_title = None
+        win._impact_today_card = win._impact_row = _W()
+        win._gap = lambda _k: 0
+
+        def covered(fn):
+            inside.append(1)
+            fn()
+            inside.pop()
+        win._covered_change = covered
+        win._toggle_range_panel(False, lambda: painted.append(bool(inside)))
+        self.assertEqual([True], painted)
 
 
 class TabSwitchTests(unittest.TestCase):

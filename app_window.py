@@ -1121,11 +1121,10 @@ class RangePicker(Dropdown):
                 pass
         self._entries = {}
         self._hits = []
-        self._on_toggle(False, None)
-        try:
-            self._paint()
-        except tk.TclError:
-            pass
+        # The host repaints this control inside its own covered change. Painted
+        # after it, the control lost its open outline one frame (12ms) after
+        # the cards were back (page_change_check, 2026-12-31).
+        self._on_toggle(False, self._paint)
 
     def _paint_panel_sized(self) -> None:
         """Called by the host once the panel canvas is packed and realised."""
@@ -5303,6 +5302,8 @@ class AppWindow:
                 self._impact_today_card.pack(fill="x", padx=20)
                 self._impact_row.pack(fill="x", padx=20,
                                       pady=(self._gap("cards_words"), 0))
+                if paint is not None:
+                    paint()
             # Closing redraws the bar and three cards: 3-4 frames over ~100ms
             # uncovered (captured 2026-10-28). Opening paints one canvas and
             # was already one frame, so it stays instant.
