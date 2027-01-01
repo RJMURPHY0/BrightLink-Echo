@@ -68,6 +68,15 @@ class RealSlipTests(unittest.TestCase):
         self.assertEqual(_fix("it was pushed to mean", 0.5, habits),
                          "it was pushed to main")
 
+    def test_an_unsure_rhyme_becomes_the_habit_word(self):
+        # 1 Jan 2027, said quickly: "rain" as typed, "brain" at 0.68 when the
+        # same recording was decoded again. The counts are the store's own.
+        habits = {"everything to main": 5, "push everything to main": 3}
+        for said in ("rain", "brain"):
+            self.assertEqual(
+                _fix(f"tree, just push everything to {said}.", 0.68, habits),
+                "tree, just push everything to main.")
+
     def test_the_engine_capital_on_a_slip_is_dropped_mid_sentence(self):
         self.assertEqual(_fix("push everything to Maine now"),
                          "push everything to main now")
@@ -96,6 +105,41 @@ class MustNotFireTests(unittest.TestCase):
         # ...and with the engine unsure, the ratio still protects it.
         habits = {"pushed to main": 8, "pushed to mean": 3}
         self.assertEqual(_fix("pushed to mean", 0.5, habits), "pushed to mean")
+
+    def test_a_rhyme_heard_surely_is_a_different_word(self):
+        # Even the strong tier (habit said 20 times, variant never) leaves it.
+        self.assertEqual(_fix("push everything to train"),
+                         "push everything to train")
+
+    def test_a_rhyme_the_person_also_says_is_left_alone(self):
+        habits = {"everything to main": 8, "everything to train": 3}
+        self.assertEqual(_fix("push everything to train", 0.5, habits),
+                         "push everything to train")
+
+    def test_a_two_letter_rhyme_is_not_enough(self):
+        habits = {"send it over to jay": 20}
+        self.assertEqual(_fix("send it over to day", 0.5, habits),
+                         "send it over to day")
+
+    def test_rhymes_are_spelt_alike_from_the_first_vowel(self):
+        for said, target in (("rain", "main"), ("brain", "main"),
+                             ("ain", "main")):
+            self.assertTrue(pl._rhymes(said, target), (said, target))
+        for said, target in (("ran", "main"), ("main", "main"),
+                             ("remain", "main"), ("day", "jay"),
+                             ("mean", "main")):
+            self.assertFalse(pl._rhymes(said, target), (said, target))
+
+    def test_spelt_alike_but_said_differently_is_not_a_rhyme(self):
+        # Codex review of this change: "mower" and "tower" share "ower".
+        habits = {"please inspect the tower": 5}
+        self.assertEqual(_fix("please inspect the mower", 0.68, habits),
+                         "please inspect the mower")
+        for said, target in (("mower", "tower"), ("bear", "near"),
+                             ("move", "glove"), ("war", "star"),
+                             ("done", "phone"), ("wind", "grind"),
+                             ("put", "strut"), ("said", "braid")):
+            self.assertFalse(pl._rhymes(said, target), (said, target))
 
     def test_another_form_of_the_word_is_not_a_slip(self):
         # Corpus run: "a push to main deploys" -> "a pushed to main".

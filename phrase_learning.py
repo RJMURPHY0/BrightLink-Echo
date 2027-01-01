@@ -986,6 +986,38 @@ def _sounds_close(said: str, target: str, dm, nasal: bool) -> bool:
     return any(t[:-1] == s and t[-1] in "NM" for s in cs for t in ct)
 
 
+_VOWELS = "aeiouy"
+# The shared ending a rhyme must have, in letters ("ain"). Two would let
+# "day"/"way"-sized words through; the habit's word is never an everyday one,
+# but three keeps the match to something a listener would call the same word.
+RHYME_MIN_TAIL = 3
+# Endings spelt alike but said differently ("tower"/"mower", "near"/"bear",
+# "love"/"move", "war"/"car"): the spelling proves nothing about the sound
+# there, so an ending that starts this way is never taken as a rhyme. Found by
+# the Codex review: "inspect the mower" became "inspect the tower".
+_RHYME_UNRELIABLE = (
+    "ow", "ou", "ea", "oo", "ei", "ie", "ey", "ove", "ome", "one", "ose",
+    "ost", "oth", "ord", "ork", "orm", "ive", "ave", "ere", "ind", "ull",
+    "ush", "ut", "all", "ant", "ar", "as", "aid")
+
+
+def _rhymes(said: str, target: str) -> bool:
+    """Same word but for the consonants it starts on: "rain" or "brain" for
+    "main". Spelling, not sound codes, on purpose: the codes of "rain" (RN) and
+    "ran" (RN) are equal, and only the first is the slip. Measured 1 Jan 2027:
+    "push everything to main", said quickly, came back "to rain" at 0.68, and
+    the equal-code gate above could not reach it (RN against MN)."""
+    i = next((k for k, ch in enumerate(said) if ch in _VOWELS), -1)
+    j = next((k for k, ch in enumerate(target) if ch in _VOWELS), -1)
+    if i < 0 or j < 0:
+        return False
+    tail = said[i:]
+    if tail.startswith(_RHYME_UNRELIABLE):
+        return False
+    return (len(tail) >= RHYME_MIN_TAIL and tail == target[j:]
+            and said[:i] != target[:j])
+
+
 # Endings that make one word another form of the same word. "push" for
 # "pushed" or "Claude" for "Claude's" is a different thing said, not a slip,
 # and the corpus run turned "a push to main deploys" into "a pushed to main".
@@ -1048,7 +1080,9 @@ def apply_habits(text: str, habits: dict, word_conf=None, index=None,
     when every word but one matches H exactly and in order, with nothing but
     spaces between them, and the odd word out:
       * sounds like H's word in that place (see _sounds_close), or is one word
-        of the same length and sound standing for two of H's ("domain");
+        of the same length and sound standing for two of H's ("domain"), or,
+        when the engine was UNSURE of it, rhymes with H's word ("rain" for
+        "main", see _rhymes);
       * in a substitution, is replaced by a word that is NOT ordinary English
         ("main", "absolutely"), is not another form of it ("push"/"pushed"),
         and has two anchors either side: swapping one everyday word for
@@ -1154,7 +1188,10 @@ def apply_habits(text: str, habits: dict, word_conf=None, index=None,
                             and variant * HABIT_STRONG_RATIO <= count):
                         continue
                     if not _close(said, target, not merge):
-                        continue
+                        # A rhyme counts only for a word the engine itself
+                        # doubted: heard surely, "train" is "train".
+                        if merge or c >= LEARN_CONF or not _rhymes(said, target):
+                            continue
                     if forgotten:
                         lo = max(0, i - 3)
                         near = low[lo:i + j] + [target] + low[i + j + 1:end + 3]
