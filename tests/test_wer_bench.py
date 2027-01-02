@@ -4,10 +4,25 @@ the real history.json."""
 
 import os
 import sys
-import tempfile
+import contextlib
+import io
+import shutil
+import uuid
 import types
 import unittest
 from unittest import mock
+import numpy as np
+
+
+@contextlib.contextmanager
+def bench_temp_dir():
+    # Windows sandboxes can block files under tempfile's private directories.
+    path = os.path.join(os.path.dirname(__file__), "bench-" + uuid.uuid4().hex)
+    os.mkdir(path)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -17,6 +32,75 @@ import wer_bench as wb  # noqa: E402
 
 
 class NormaliseTests(unittest.TestCase):
+    def test_review_fixes_for_numbers(self):
+        self.assertEqual(wb.normalise("add one and two"), ["add", "one", "and", "two"])
+        self.assertEqual(wb.normalise("one hundred and five"),
+                         wb.normalise("one hundred five"))
+        self.assertEqual(wb.normalise("\u00a32.5"), ["two", "pounds", "fifty"])
+        self.assertEqual(wb.normalise("\u00a32.05"), ["two", "pounds", "five"])
+
+    def test_confidence_survives_a_spelt_number(self):
+        hyp = wb.normalise("one hundred and five cats")
+        stats = wb.confidence_stats(hyp, hyp, [("one", .9), ("hundred", .9),
+                                               ("and", .5), ("five", .9),
+                                               ("cats", .7)])
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["words"], 4)
+
+    def test_disagreements_follow_the_language(self):
+        a = {"c": {"hyp": "\u6771\u4eac", "ref": "x"}}
+        b = {"c": {"hyp": "\u4eac\u90fd", "ref": "x"}}
+        self.assertEqual(len(wb.top_disagreements(a, b, lang="ja")), 1)
+
+    def test_real_words_in_round_brackets_are_kept(self):
+        self.assertEqual(wb.normalise("paid (that is the plan) today (laughs)"),
+                         ["paid", "that", "is", "the", "plan", "today"])
+        self.assertEqual(wb.normalise("bonjour <rire> [bruit] (le plan)", "fr"),
+                         ["bonjour", "le", "plan"])
+        self.assertEqual(wb.normalise("my favourite neighbourhood"),
+                         wb.normalise("my favorite neighborhood"))
+
+    def test_tags_and_british_spellings(self):
+        self.assertEqual(wb.normalise("<laugh> [noise] (inaudible) <overlap> hello"),
+                         ["hello"])
+        for uk, us in (("colour", "color"), ("favour", "favor"),
+                       ("behaviour", "behavior"), ("labour", "labor"),
+                       ("neighbour", "neighbor"), ("realise", "realize"),
+                       ("organise", "organize"), ("recognise", "recognize"),
+                       ("apologise", "apologize"),
+                       ("organisation", "organization"),
+                       ("analyse", "analyze"), ("centre", "center"),
+                       ("metre", "meter"), ("theatre", "theater"),
+                       ("litre", "liter"), ("travelling", "traveling"),
+                       ("cancelled", "canceled"), ("modelling", "modeling"),
+                       ("labelled", "labeled"), ("programme", "program"),
+                       ("cheque", "check"), ("grey", "gray"),
+                       ("defence", "defense"), ("licence", "license"),
+                       ("practise", "practice"), ("judgement", "judgment"),
+                       ("aluminium", "aluminum"), ("mum", "mom")):
+            with self.subTest(uk=uk):
+                self.assertEqual(wb.normalise(uk), wb.normalise(us))
+
+    def test_currency_ordinals_times_and_colloquial_words(self):
+        for written, spoken in (("£5", "five pounds"),
+                                ("$5", "five dollars"),
+                                ("£2.50", "two pounds fifty"),
+                                ("1st", "first"), ("2nd", "second"),
+                                ("3rd", "third"), ("21st", "twenty first"),
+                                ("9:30", "nine thirty"),
+                                ("ok", "okay"), ("gonna", "going to"),
+                                ("wanna", "want to"),
+                                ("one hundred and five", "one hundred five")):
+            with self.subTest(written=written):
+                self.assertEqual(wb.normalise(written), wb.normalise(spoken))
+        self.assertEqual(wb.normalise("cause"), ["cause"])
+
+    def test_non_english_keeps_unicode_and_skips_english_rules(self):
+        self.assertEqual(wb.normalise("Été, 東京! café", "fr"),
+                         ["été", "東京", "café"])
+        self.assertEqual(wb.normalise("I'm 21, um colour", "fr"),
+                         ["i", "m", "21", "um", "colour"])
+
     def test_case_and_punctuation(self):
         self.assertEqual(wb.normalise("Hello, World!  It works."),
                          ["hello", "world", "it", "works"])
@@ -45,6 +129,33 @@ class NormaliseTests(unittest.TestCase):
 
 
 class ScoreTests(unittest.TestCase):
+    def test_group_and_confidence_report(self):
+        clip = wb.Clip("one", "unused", "the cat", "s1", "Welsh")
+        row = wb.score_clip(clip, "the dog", 1, .1, None,
+                            confidences=[("the", .95), ("dog", .7)])
+        result = {"v": {"config": {"speed": 1.2, "gain_db": -20,
+                                   "noise_rms": .002},
+                        "datasets": {"set": {"summary": wb.summarise([row]),
+                                              "per_clip": [row]}},
+                        "peak_memory_mb_after_variant": 1}}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            wb.print_table(result, {}, True)
+        shown = output.getvalue()
+        self.assertIn("Welsh", shown)
+        self.assertIn("stress test", shown)
+        self.assertIn("natural fast speech", shown)
+        self.assertIn("under 0.80", shown)
+        self.assertIn("substituted or inserted mean 0.700", shown)
+
+    def test_confidence_for_substitution_and_insertion(self):
+        stats = wb.confidence_stats("the cat".split(), "the dog now".split(),
+                                    [("the", .95), ("dog", .7), ("now", .6)])
+        self.assertEqual(stats["under_080"], 2)
+        self.assertEqual(stats["wrong_count"], 2)
+        self.assertAlmostEqual(stats["wrong_sum"] / 2, .65)
+        self.assertIsNone(wb.confidence_stats(["a"], ["a"], []))
+
     def test_counts(self):
         ref = "the cat sat on the mat".split()
         self.assertEqual(wb.align_counts(ref, ref), (0, 0, 0))
@@ -73,6 +184,18 @@ class ScoreTests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_one_speaker_is_too_few_to_judge(self):
+        one = wb.paired_bootstrap([5, 4], [1, 0], [50, 50], speakers=["a", "a"])
+        self.assertTrue(one["too_few"])
+        many = wb.paired_bootstrap([1] * 8, [0] * 8, [10] * 8)
+        self.assertFalse(many["too_few"])
+
+    def test_resamples_whole_speakers(self):
+        grouped = wb.paired_bootstrap([1, 1, 0, 0], [0, 0, 1, 1],
+                                      [10] * 4, speakers=["a", "a", "b", "b"])
+        self.assertEqual(grouped["clips"], 2)
+        self.assertFalse(grouped["excludes_zero"])
+
     def test_clear_difference_detected(self):
         n = 60
         r = wb.paired_bootstrap([3] * n, [1] * n, [10] * n)
@@ -102,6 +225,31 @@ class BootstrapTests(unittest.TestCase):
 
 
 class VariantTests(unittest.TestCase):
+    def test_stress_keys_and_rejections(self):
+        v = wb.parse_variant("stress:speed=1.2,gain_db=-20,noise_rms=0.002")
+        self.assertEqual((v.speed, v.gain_db, v.noise_rms), (1.2, -20, .002))
+        for spec in ("speed=nan", "speed=0", "speed=3", "gain_db=inf",
+                     "noise_rms=-1", "noise_rms=2", "noise_rms=no"):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                wb.parse_variant("bad:" + spec)
+
+    def test_audio_stress_is_deterministic_and_path_independent(self):
+        with bench_temp_dir() as d:
+            import wave
+            path = os.path.join(d, "a.wav")
+            samples = (np.sin(np.arange(16000) * .1) * 12000).astype("<i2")
+            with wave.open(path, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(samples.tobytes())
+            clip = wb.Clip("a", path, "a")
+            a = wb.prepare_audio(clip, wb.parse_variant("a:speed=1.2,gain_db=-20,noise_rms=0.002,path=batch"))
+            b = wb.prepare_audio(clip, wb.parse_variant("b:speed=1.2,gain_db=-20,noise_rms=0.002,path=stream"))
+            np.testing.assert_array_equal(a[0], b[0])
+            self.assertEqual(a[1], 16000)
+            self.assertLess(len(a[0]), 16000)
+
     def test_defaults(self):
         v = wb.parse_variant("shipped")
         self.assertEqual((v.version, v.quantization, v.threads, v.path),
@@ -169,6 +317,33 @@ class OverrideTests(unittest.TestCase):
 
 
 class LoaderTests(unittest.TestCase):
+    def test_manifest_header_bom_and_join_by_speaker(self):
+        with bench_temp_dir() as d:
+            for name in ("a.wav", "b.wav", "c.wav"):
+                self._touch(d, name)
+            with open(os.path.join(d, "manifest.tsv"), "w", encoding="utf-8-sig") as fh:
+                fh.write("#cols:path\ttext\tspeaker\tgroup\textra\n"
+                         "a.wav\tfirst\ts1\tWelsh\tx\n"
+                         "b.wav\tsecond\ts2\tWelsh\tx\n"
+                         "c.wav\tthird\ts1\tWelsh\tx\n")
+            clips = wb.load_folder(d)
+            self.assertEqual([(c.speaker, c.group) for c in clips],
+                             [("s1", "Welsh"), ("s2", "Welsh"), ("s1", "Welsh")])
+            with mock.patch.object(wb, "decode_audio", return_value=(np.zeros(16000), 16000)):
+                joined = wb.join_clips(clips, 2)
+            self.assertEqual(joined[0].reference, "first third")
+            self.assertEqual(len(joined[0].parts), 2)
+            self.assertEqual(joined[1].speaker, "s2")
+            def fake_decode(path):
+                level = {"a.wav": .1, "b.wav": .2, "c.wav": .3}[os.path.basename(path)]
+                return np.full(16000, level, dtype=np.float32), 16000
+            with mock.patch.object(wb, "decode_audio", side_effect=fake_decode):
+                audio, rate = wb.prepare_audio(joined[0], wb.parse_variant("plain"))
+            self.assertEqual(rate, 16000)
+            self.assertEqual(len(audio), 32000)
+            self.assertAlmostEqual(float(audio[15999]), .1, places=5)
+            self.assertAlmostEqual(float(audio[16000]), .3, places=5)
+
     def _touch(self, *parts):
         p = os.path.join(*parts)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -177,7 +352,7 @@ class LoaderTests(unittest.TestCase):
         return p
 
     def test_librispeech(self):
-        with tempfile.TemporaryDirectory() as d:
+        with bench_temp_dir() as d:
             self._touch(d, "84", "121123", "84-121123-0000.flac")
             self._touch(d, "84", "121123", "84-121123-0001.flac")
             with open(os.path.join(d, "84", "121123", "84-121123.trans.txt"),
@@ -189,9 +364,10 @@ class LoaderTests(unittest.TestCase):
             self.assertEqual([c.clip_id for c in clips],
                              ["84-121123-0000", "84-121123-0001"])
             self.assertEqual(clips[0].reference, "GO DO YOU HEAR")
+            self.assertEqual(clips[0].speaker, "84")
 
     def test_manifest(self):
-        with tempfile.TemporaryDirectory() as d:
+        with bench_temp_dir() as d:
             self._touch(d, "a", "one.wav")
             self._touch(d, "two.mp3")
             self._touch(d, "three.txt")
@@ -206,7 +382,7 @@ class LoaderTests(unittest.TestCase):
                              [("a/one.wav", "Hello there"), ("two.mp3", "Second clip")])
 
     def test_corrections_uses_only_corrected_rows_with_audio(self):
-        with tempfile.TemporaryDirectory() as d:
+        with bench_temp_dir() as d:
             with open(os.path.join(d, "20261130101010123456.wav"), "wb") as fh:
                 fh.write(b"x")
             history = [
@@ -243,7 +419,7 @@ class LoaderTests(unittest.TestCase):
     def test_loaders_do_not_decode(self):
         with mock.patch.object(wb, "decode_audio",
                                side_effect=AssertionError("loaders must not decode")):
-            with tempfile.TemporaryDirectory() as d:
+            with bench_temp_dir() as d:
                 self._touch(d, "x.wav")
                 with open(os.path.join(d, "manifest.tsv"), "w", encoding="utf-8") as fh:
                     fh.write("x.wav\thi\n")

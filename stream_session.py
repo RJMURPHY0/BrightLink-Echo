@@ -117,6 +117,87 @@ def repair_seam(prev: str, nxt: str,
     return prev, nxt
 
 
+JOIN_WORDS = 4     # words either side of a cut that join_plan lines up
+JOIN_GAP = 0.25    # silence (s) a pass must leave before a word is filled in
+
+
+def join_plan(prev: str, trail: list, text: str, lead: list = (),
+              first: Optional[float] = None, trail_at: list = ()) -> tuple[int, int, int]:
+    """How to settle the WORDS at a chunk join: (drop, back, fill). `drop`
+    words come off the head of `text`, or the last `back` words of `lead` go
+    in front of it, or the first `fill` words of `trail` do. At most one is
+    non-zero.
+
+    `prev` is the text before the cut and `trail` what that same pass heard
+    just after it; `text` is the next piece, `lead` what its pass heard just
+    before the cut and `first` how long after the cut its first word starts
+    (both only when it was decoded with context; the piece at the stop has
+    neither).
+
+    Two passes time a word at the cut up to a quarter of a second apart, so
+    each kept it ("is already used" + "used because it") or each left it to
+    the other. The cut in `text` moves only when `text` does not already
+    open the way `trail` does, and only to a place where the passes agree: a
+    word both kept is dropped when the earlier pass also heard what follows
+    it, and a word both left out is put back. A phrase said twice ("Send the
+    report." + "Send the report to me") opens as `trail` does and stays said
+    twice. When the later pass heard none of `trail` and starts after it,
+    `trail` is filled in ("well, I don't know" was heard only by the earlier
+    pass). `prev` is never changed (it may already be typed)."""
+    pw, nw = prev.split()[-JOIN_WORDS:], text.split()
+    lw = list(lead)[-JOIN_WORDS:]
+    if not pw or not (trail or lw):
+        return 0, 0, 0
+    left = [_bare(w) or w for w in pw + list(trail)]
+    right = [_bare(w) or w for w in lw + nw[:2 * JOIN_WORDS]]
+    cut, base = len(pw), len(lw)
+
+    def agree(at: int) -> tuple[int, int]:
+        """Words in a row the passes share before and after a cut at `at`."""
+        back = 0
+        while back < min(cut, at) and left[cut - 1 - back] == right[at - 1 - back]:
+            back += 1
+        fwd = 0
+        while (cut + fwd < len(left) and at + fwd < len(right)
+               and left[cut + fwd] == right[at + fwd]):
+            fwd += 1
+        return back, fwd
+
+    back, fwd = agree(base)
+    if fwd:
+        return 0, 0, 0
+    best, best_score = None, back
+    for at in range(len(right) + 1):
+        b, f = agree(at)
+        # Dropped words must all be words `prev` ends with, with the word
+        # after them agreed too; words put back must all open `trail`.
+        ok = (b >= at - base and f) if at > base else (f >= base - at)
+        if at != base and ok and (b + f > best_score or (
+                b + f == best_score and best is not None
+                and abs(at - base) < abs(best - base))):
+            best, best_score = at, b + f
+    if best is not None:
+        return (best - base, 0, 0) if best > base else (0, base - best, 0)
+    if first is not None and not set(left[cut:]) & set(right):
+        return 0, 0, sum(1 for t in list(trail_at)[:len(trail)] if t < first - JOIN_GAP)
+    return 0, 0, 0
+
+
+def join_head(prev: str, trail: list, text: str, lead: list = (),
+              first: Optional[float] = None, trail_at: list = (),
+              clean: Optional[Callable[[str], str]] = None) -> str:
+    """`text` with its head settled as join_plan says. `clean` is the
+    engine's own clean-up, run on any word put in front so a filler it
+    removes stays removed."""
+    drop, back, fill = join_plan(prev, trail, text, lead, first, trail_at)
+    added = list(lead)[len(lead) - back:] if back else list(trail)[:fill]
+    if not drop and not added:
+        return text
+    if added and clean is not None:
+        added = clean(" ".join(added)).split()
+    return " ".join(added + text.split()[drop:])
+
+
 class StreamingSession:
     TICK_INTERVAL = 0.3        # seconds between worker checks
     COMMIT_AFTER = 10.0        # start looking for a boundary once uncommitted > this
@@ -152,6 +233,24 @@ class StreamingSession:
                                # word back in every one (57/60 without) for
                                # ~10ms of decode. Never reaches the returned
                                # tail audio (history clip, near-silence gate).
+    CONTEXT = 2.0              # real audio (s) either side of a committed chunk
+                               # in its decode. A chunk cut from run-on speech
+                               # and decoded alone loses words at both edges:
+                               # "result pains for each of the three" came
+                               # back "result pains. Freach of the three" and
+                               # silence either side did not mend it; the
+                               # speech before it did. The engine keeps only
+                               # the chunk's own words and join_plan settles
+                               # the word at each cut. Errors per 100 words on
+                               # run-on casual speech, 2 Jan 2027: 22.6 and
+                               # 17.5 alone, 21.3 and 16.4 with 1 s, 20.8 and
+                               # 15.8 with 2 s (one whole-clip decode: 20.5
+                               # and 15.0). Worker only, never the tail at the
+                               # stop. 0 decodes the chunk alone, as every
+                               # build to 1.8.71.
+    FRAME = 0.08               # the model writes one step per 80 ms. Cuts and
+                               # context sit on that grid so the two decodes
+                               # either side of a cut time a word the same way.
 
     def __init__(
         self,
@@ -243,6 +342,10 @@ class StreamingSession:
         # alignment phrase_learning does against the finished transcript.
         self._conf: list = []
         self._committed_sample = 0     # absolute sample position of the commit frontier
+        # (sample, (text, trail, trail_at)): the newest cut and what the pass
+        # before it heard either side (see join_head). Worker and finalize.
+        self._left: Optional[tuple] = None
+        self._part_join: Optional[tuple] = None
         self._prev_hyp_words: list[str] = []  # last caption hypothesis (for agreement)
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -301,6 +404,9 @@ class StreamingSession:
 
         if uncommitted_secs >= self.COMMIT_AFTER:
             boundary = self._find_commit_point(audio, rate, uncommitted_secs)
+            if boundary is not None and self.CONTEXT > 0:
+                # At most 80 ms earlier, still inside the quiet run.
+                boundary -= (self._committed_sample + boundary) % self._frame(rate)
             if boundary is not None:
                 chunk = audio[:boundary]
                 # finalize_text=False: forced capitals/periods per chunk corrupt
@@ -314,7 +420,20 @@ class StreamingSession:
                         self._voice.spans(head_only=True),
                         self._committed_sample, self._committed_sample + boundary)
                 conf_at = len(self._conf)
-                results = self._transcribe_paragraph_parts(chunk, rate, cut)
+                before = after = None
+                if self.CONTEXT > 0 and not cut:
+                    n = int(self.CONTEXT * rate)
+                    after = audio[boundary:boundary + n]
+                    if self._seam_left is not None:
+                        # Start the decode on the frame grid as well.
+                        lead = min(n, len(self._seam_left))
+                        lead -= (self._committed_sample - lead) % self._frame(rate)
+                        if lead > 0:
+                            before = self._seam_left[-lead:]
+                results = self._transcribe_paragraph_parts(
+                    chunk, rate, cut, before=before, after=after,
+                    left=self._left_at(self._committed_sample))
+                join = self._part_join
                 if cut:
                     self.voice_cut_s += getattr(self._engine, "last_voice_cut_s", 0.0)
                 preview = " ".join(t for t, _ in results if t)
@@ -352,6 +471,9 @@ class StreamingSession:
                             preview or not self._trim_silence):
                         self._audio_sink.write(chunk, rate)
                     self._committed_sample += boundary
+                    # Inside the locked commit: a decode finalize discarded
+                    # must not describe a cut that was never made.
+                    self._left = (self._committed_sample, join) if join else None
                     self._recorder.drop_audio_before(self._committed_sample)
                     # The caption window's start just moved — the previous
                     # hypothesis no longer aligns with it.
@@ -482,8 +604,78 @@ class StreamingSession:
                 run = 0
         return splits, lead * self.SILENCE_WIN, trail * self.SILENCE_WIN
 
+    def _left_at(self, sample: int) -> Optional[tuple]:
+        """The join left by the pass that ended exactly at `sample`, if any."""
+        left = self._left
+        return left[1] if left and left[0] == sample else None
+
+    def _frame(self, rate: int) -> int:
+        return max(1, int(round(self.FRAME * rate)))
+
+    @staticmethod
+    def _with_context(part: np.ndarray, before: Optional[np.ndarray],
+                      after: Optional[np.ndarray]) -> tuple[np.ndarray, dict]:
+        """`part` with the real audio either side of it, and the engine
+        argument that says how much of each end is context. No context gives
+        the part itself and no argument: the call that shipped before."""
+        lead = 0 if before is None else len(before)
+        trail = 0 if after is None else len(after)
+        if not lead and not trail:
+            return part, {}
+        pieces = [x for x in (before, part, after) if x is not None and len(x)]
+        return np.concatenate(pieces), {"context": (lead, trail)}
+
+    def _decode_part(self, part: np.ndarray, rate: int, ctx: str, conf,
+                     extra: dict, left: Optional[tuple]) -> tuple[str, Optional[tuple]]:
+        """One engine pass over `part`, its head settled against `left` (the
+        text before it and what that pass heard after its cut; see
+        join_plan). Returns the text and the same for the join after this
+        part, or None when this pass has nothing to say about it."""
+        conf_at = len(conf)
+        text = self._engine.transcribe(
+            part, rate,
+            context_words=ctx,
+            hotwords_str=self._hotwords,
+            finalize_text=False,
+            conf_out=conf,
+            **extra,
+        ).strip()
+        edges = getattr(self._engine, "last_edges", None) if "context" in extra else None
+        if left:
+            prev, trail, trail_at, trail_conf = left
+            lead = edges["lead"] if edges else []
+            drop, back, fill = join_plan(
+                prev, trail, text, lead, edges["first"] if edges else None, trail_at)
+            words = text.split()
+            added = lead[len(lead) - back:] if back else trail[:fill]
+            heard = ((edges.get("lead_conf") or [])[len(lead) - back:] if back
+                     else list(trail_conf)[:fill])
+            # The confidence record follows the words: align() reads it in
+            # spoken order, and a word with no entry would take the next
+            # same word's.
+            for w in words[:drop]:
+                import phrase_learning
+                key = phrase_learning.normalise_word(w)
+                for k in range(conf_at, len(conf)):
+                    if conf[k][0] == key:
+                        del conf[conf_at:k + 1]
+                        break
+            if added:
+                clean = getattr(self._engine, "clean_words", None)
+                if clean is not None:
+                    added = clean(" ".join(added), self._hotwords).split()
+                conf[conf_at:conf_at] = [e for group in heard for e in group]
+            if drop or added:
+                text = " ".join(added + words[drop:])
+        if not edges or not text or not extra["context"][1]:
+            return text, None
+        return text, (text, edges["trail"], edges["trail_at"],
+                      edges.get("trail_conf") or [])
+
     def _transcribe_paragraph_parts(
-        self, chunk: np.ndarray, rate: int, voice_spans=None, conf_out=None
+        self, chunk: np.ndarray, rate: int, voice_spans=None, conf_out=None,
+        before: Optional[np.ndarray] = None, after: Optional[np.ndarray] = None,
+        left: Optional[tuple] = None
     ) -> list[tuple[str, bool]]:
         """Transcribe a chunk, split at paragraph-length pauses when
         auto-paragraphs is on. Returns (text, break_before) pairs and updates
@@ -491,19 +683,21 @@ class StreamingSession:
         a split never costs recognition accuracy. voice_spans (chunk-relative
         sample ranges of someone else's voice) are handed to the engine only
         when there are any, so without them every call is the one that
-        shipped before voice isolation."""
+        shipped before voice isolation. `before` and `after` are the audio
+        either side of the chunk (see CONTEXT); a chunk with voice spans is
+        decoded without them. `left` is the join before the chunk and
+        `self._part_join` is left holding the join after it (see join_head)."""
         base_ctx = self._context_with_committed()
         conf = self._conf if conf_out is None else conf_out
+        self._part_join = None
+        if voice_spans:
+            before = after = left = None
         if not self._auto_paragraphs:
             extra = {"voice_spans": list(voice_spans)} if voice_spans else {}
-            text = self._engine.transcribe(
-                chunk, rate,
-                context_words=base_ctx,
-                hotwords_str=self._hotwords,
-                finalize_text=False,
-                conf_out=conf,
-                **extra,
-            ).strip()
+            chunk, around = self._with_context(chunk, before, after)
+            extra.update(around)
+            text, self._part_join = self._decode_part(
+                chunk, rate, base_ctx, conf, extra, left)
             return [(text, False)]
         splits, lead_q, trail_q = self._quiet_profile(chunk, rate)
         first_break = (self._carry_quiet + lead_q) >= self.PARAGRAPH_PAUSE
@@ -513,6 +707,14 @@ class StreamingSession:
             self._carry_quiet += len(chunk) / rate
         else:
             self._carry_quiet = trail_q
+        # With context, a split gets its neighbouring audio too: a long
+        # mumble reads as a pause, and the words either side of a split made
+        # inside one were lost ("I don't know").
+        inner = 0
+        if before is not None or after is not None:
+            inner = int(self.CONTEXT * rate)
+            grid = self._frame(rate)
+            splits = [s - (self._committed_sample + s) % grid for s in splits]
         parts: list[tuple[int, np.ndarray]] = []
         prev = 0
         for s in splits:
@@ -521,19 +723,25 @@ class StreamingSession:
         parts.append((prev, chunk[prev:]))
         out: list[tuple[str, bool]] = []
         ctx = base_ctx
-        for at, part in parts:
+        for i, (at, part) in enumerate(parts):
             if len(part) < int(rate * 0.25):
+                self._part_join = None
                 continue
             mine = relative_spans(voice_spans, at, at + len(part)) if voice_spans else []
             extra = {"voice_spans": mine} if mine else {}
-            text = self._engine.transcribe(
-                part, rate,
-                context_words=ctx,
-                hotwords_str=self._hotwords,
-                finalize_text=False,
-                conf_out=conf,
-                **extra,
-            ).strip()
+            if inner and not mine:
+                end = at + len(part)
+                lead = min(inner, at)
+                lead -= lead % grid
+                part, around = self._with_context(
+                    part,
+                    before if i == 0 else chunk[at - lead:at],
+                    after if i == len(parts) - 1 else chunk[end:end + inner])
+                extra.update(around)
+            # The join before this part: the caller's for the part that opens
+            # the chunk, the part before's otherwise.
+            text, self._part_join = self._decode_part(
+                part, rate, ctx, conf, extra, left if at == 0 else self._part_join)
             if not text:
                 continue
             # Parts after the first surviving one were separated from it by a
@@ -597,6 +805,8 @@ class StreamingSession:
                 joined = " ".join(texts)
                 for i in range(ch["n"]):
                     self._committed_texts[first + i] = joined if i == 0 else ""
+                # The join after this chunk described the text just replaced.
+                self._left = None
                 a, b = ch["conf"][0] + conf_shift, ch["conf"][1] + conf_shift
                 self._conf[a:b] = new_conf
                 conf_shift += len(new_conf) - (b - a)
@@ -839,6 +1049,7 @@ class StreamingSession:
             committed_texts = list(self._committed_texts)
             para_flags = list(self._para_flags)
             seams = {k: t for k, (_r, t) in self._seam_texts.items()}
+            left = self._left_at(committed_sample)
 
         tail: Optional[np.ndarray] = None
         if audio is not None and len(audio) > 0:
@@ -854,7 +1065,10 @@ class StreamingSession:
                 cut = relative_spans(voice.spans(), tail_at, tail_at + len(tail))
             padded = np.concatenate(
                 [tail, np.zeros(int(self.FINAL_PAD * rate), dtype=tail.dtype)])
-            tail_entries = self._transcribe_paragraph_parts(padded, rate, cut)
+            # The same decode as ever; `left` only settles a word the last
+            # commit already wrote (text work, no model time at the stop).
+            tail_entries = self._transcribe_paragraph_parts(
+                padded, rate, cut, left=left)
             if cut:
                 self.voice_cut_s += getattr(self._engine, "last_voice_cut_s", 0.0)
         if voice is not None:

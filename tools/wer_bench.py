@@ -51,11 +51,13 @@ import contextlib
 import gc
 import importlib
 import json
+import math
 import os
 import random
 import re
 import sys
 import time
+import unicodedata
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
@@ -252,9 +254,70 @@ _CONTRACTIONS = {
     "they'll": "they will", "it'll": "it will", "that'll": "that will",
 }
 _FILLERS = {"um", "umm", "uh", "uhh", "mm", "mmm", "hmm", "erm"}
+_PAREN_TAG = re.compile(
+    r"\((?:inaudible|unintelligible|unclear|laughs?|laughter|laughing|noise|"
+    r"coughs?|coughing|sighs?|breath|music|applause|crosstalk|overlap|"
+    r"silence|pause|foreign)\)")
 _ONES = ("zero one two three four five six seven eight nine ten eleven twelve "
          "thirteen fourteen fifteen sixteen seventeen eighteen nineteen").split()
 _TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_ORDINALS = {"one": "first", "two": "second", "three": "third",
+             "five": "fifth", "eight": "eighth", "nine": "ninth",
+             "twelve": "twelfth", "twenty": "twentieth", "thirty": "thirtieth",
+             "forty": "fortieth", "fifty": "fiftieth", "sixty": "sixtieth",
+             "seventy": "seventieth", "eighty": "eightieth",
+             "ninety": "ninetieth", "hundred": "hundredth",
+             "thousand": "thousandth"}
+_SPELLINGS = {}
+for _uk, _us in {
+    "colour": "color", "favour": "favor", "behaviour": "behavior",
+    "labour": "labor", "neighbour": "neighbor", "honour": "honor",
+    "realise": "realize", "organise": "organize",
+    "recognise": "recognize", "apologise": "apologize",
+    "analyse": "analyze", "centre": "center", "metre": "meter",
+    "theatre": "theater", "litre": "liter",
+    "travel": "travel", "cancel": "cancel", "model": "model",
+    "label": "label", "programme": "program", "cheque": "check",
+    "grey": "gray", "defence": "defense", "licence": "license",
+    "practise": "practice", "judgement": "judgment",
+    "aluminium": "aluminum", "mum": "mom",
+    "favourite": "favorite", "favourites": "favorites",
+    "neighbourhood": "neighborhood", "neighbourhoods": "neighborhoods",
+    "honourable": "honorable", "flavour": "flavor", "flavours": "flavors",
+    "humour": "humor", "rumour": "rumor", "rumours": "rumors",
+}.items():
+    _SPELLINGS[_uk] = _us
+for _uk, _us in {"colour": "color", "favour": "favor",
+                 "behaviour": "behavior", "labour": "labor",
+                 "neighbour": "neighbor", "honour": "honor"}.items():
+    for _suffix in ("s", "ed", "ing", "ful", "less"):
+        _SPELLINGS[_uk + _suffix] = _us + _suffix
+for _uk, _us in {"realise": "realize", "organise": "organize",
+                 "recognise": "recognize", "apologise": "apologize",
+                 "analyse": "analyze"}.items():
+    for _ending, _replacement in (("s", "s"), ("d", "d"), ("r", "r")):
+        _SPELLINGS[_uk + _ending] = _us + _replacement
+    _SPELLINGS[_uk[:-1] + "ing"] = _us[:-1] + "ing"
+for _uk, _us in {"organisation": "organization", "realisation": "realization",
+                 "recognition": "recognition", "apology": "apology"}.items():
+    _SPELLINGS[_uk] = _us
+    _SPELLINGS[_uk + "s"] = _us + "s"
+for _uk, _us in {"centre": "center", "metre": "meter",
+                 "theatre": "theater", "litre": "liter"}.items():
+    _SPELLINGS[_uk + "s"] = _us + "s"
+for _uk, _us in {"travelling": "traveling", "travelled": "traveled",
+                 "traveller": "traveler", "cancelled": "canceled",
+                 "cancelling": "canceling", "modelling": "modeling",
+                 "modelled": "modeled", "labelled": "labeled",
+                 "labelling": "labeling"}.items():
+    _SPELLINGS[_uk] = _us
+for _uk, _us in {"programme": "program", "cheque": "check",
+                 "grey": "gray", "defence": "defense",
+                 "licence": "license", "practise": "practice",
+                 "judgement": "judgment", "mum": "mom"}.items():
+    _SPELLINGS[_uk + "s"] = _us + "s"
+_NUMBER_SCALES = {"hundred", "thousand", "million", "billion"}
+_NUMBER_WORDS = set(_ONES + _TENS[2:]) | _NUMBER_SCALES
 
 
 def _spell_int(n: int) -> str:
@@ -285,14 +348,46 @@ def _spell_number(tok: str) -> str:
     return _spell_int(int(tok)) if len(tok) < 16 else tok
 
 
-def normalise(text: str) -> list[str]:
+def _ordinal(n: int) -> str:
+    words = _spell_int(n).split()
+    words[-1] = _ORDINALS.get(words[-1], words[-1] + "th")
+    return " ".join(words)
+
+
+def normalise(text: str, lang: str = "en") -> list[str]:
     """Words for WER: lower-case, typographic apostrophes straightened,
     contractions expanded, digits spelt out, punctuation and hyphens removed,
     fillers (um, uh, mm) dropped. Applied identically to reference and
     hypothesis."""
-    t = (text or "").lower().replace("\u2019", "'").replace("\u2018", "'")
+    t = (text or "").lower()
+    # Transcript tags are not speech: <laugh>, [noise]. Dictation never writes
+    # angle or square brackets, so these go in every language.
+    t = re.sub(r"<[^>]*>|\[[^]]*\]", " ", t)
+    if lang != "en":
+        return [w for w in "".join(
+            ch if unicodedata.category(ch)[0] in "LMN" else " "
+            for ch in t).split()]
+    # Round brackets can hold real words ("(that is the plan)"), so only a
+    # known tag inside them is dropped.
+    t = _PAREN_TAG.sub(" ", t)
+    t = t.replace("\u2019", "'").replace("\u2018", "'")
     t = t.replace("%", " percent ").replace("&", " and ")
     t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)
+    def currency(match):
+        amount = match.group(2)
+        whole, dot, pennies = amount.partition(".")
+        unit = "pound" if match.group(1) == "£" else "dollar"
+        result = _spell_int(int(whole)) + " " + unit + ("" if whole == "1" else "s")
+        pennies = (pennies + "0")[:2]  # "2.5" is two pounds fifty
+        if dot and int(pennies):
+            result += " " + _spell_int(int(pennies))
+        return result
+    t = re.sub(r"([£$])(\d+(?:\.\d{1,2})?)", currency, t)
+    t = re.sub(r"\b(\d+)(st|nd|rd|th)\b", lambda m: _ordinal(int(m[1])), t)
+    t = re.sub(r"\b(\d{1,2}):(\d{2})\b",
+               lambda m: _spell_int(int(m[1])) + " " + _spell_int(int(m[2])), t)
+    t = re.sub(r"\b(gonna|wanna)\b",
+               lambda m: "going to" if m[1] == "gonna" else "want to", t)
     out: list[str] = []
     for raw in re.split(r"\s+", t):
         raw = raw.strip("\"()[]{}.,!?;:-_*/\\")
@@ -318,8 +413,17 @@ def normalise(text: str) -> list[str]:
                     continue
                 sub = re.sub(r"[^a-z0-9']", "", sub).strip("'")
                 if sub and sub not in _FILLERS:
-                    out.append(sub)
-    return out
+                    out.append(_SPELLINGS.get(sub, "okay" if sub == "ok" else sub))
+    return [out[j] for j in _number_and_kept(out)]
+
+
+def _number_and_kept(words: list[str]) -> list[int]:
+    """Indexes to keep once the "and" inside a spelt number is dropped
+    ("one hundred and five"). An "and" between two plain numbers is a real
+    word ("add one and two") and stays."""
+    return [j for j, w in enumerate(words) if not (
+        w == "and" and 0 < j < len(words) - 1
+        and words[j - 1] in _NUMBER_SCALES and words[j + 1] in _NUMBER_WORDS)]
 
 
 def align_counts(ref: list[str], hyp: list[str]) -> tuple[int, int, int]:
@@ -346,17 +450,31 @@ def align_counts(ref: list[str], hyp: list[str]) -> tuple[int, int, int]:
     return s, dele, ins
 
 
+# A resample of one or two speakers or clips gives a point, not an interval.
+MIN_BOOTSTRAP_UNITS = 5
+
+
 def paired_bootstrap(err_a: list[int], err_b: list[int], words: list[int],
                      resamples: int = BOOTSTRAP_RESAMPLES,
-                     seed: int = BOOTSTRAP_SEED) -> dict:
+                     seed: int = BOOTSTRAP_SEED,
+                     speakers: Optional[list[str]] = None) -> dict:
     """WER(a) - WER(b) over the same clips, resampling clips with replacement.
     Returns the observed difference (percentage points), the 95% interval and
     whether it excludes zero."""
     ea, eb, w = (np.asarray(x, dtype=np.float64) for x in (err_a, err_b, words))
+    if speakers is not None and any(speakers):
+        if len(speakers) != len(w):
+            raise ValueError("speaker count must match clip count")
+        keys = list(dict.fromkeys(s or f"__clip_{i}" for i, s in enumerate(speakers)))
+        groups = [np.array([j for j, s in enumerate(speakers)
+                            if (s or f"__clip_{j}") == key]) for key in keys]
+        ea = np.array([ea[g].sum() for g in groups])
+        eb = np.array([eb[g].sum() for g in groups])
+        w = np.array([w[g].sum() for g in groups])
     n = len(w)
     if n == 0 or w.sum() == 0:
         return {"clips": n, "diff_pts": 0.0, "lo": 0.0, "hi": 0.0,
-                "excludes_zero": False}
+                "excludes_zero": False, "too_few": True}
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, n, size=(resamples, n))
     tw = w[idx].sum(axis=1)
@@ -365,7 +483,8 @@ def paired_bootstrap(err_a: list[int], err_b: list[int], words: list[int],
     lo, hi = np.percentile(diffs, [2.5, 97.5])
     return {"clips": n, "diff_pts": float((ea.sum() - eb.sum()) / w.sum() * 100.0),
             "lo": float(lo), "hi": float(hi),
-            "excludes_zero": bool(lo > 0 or hi < 0)}
+            "excludes_zero": bool(lo > 0 or hi < 0),
+            "too_few": n < MIN_BOOTSTRAP_UNITS}
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +496,9 @@ class Clip:
     clip_id: str
     path: str
     reference: str
+    speaker: str = ""
+    group: str = ""
+    parts: tuple[str, ...] = ()
 
 
 def load_librispeech(root: str) -> list[Clip]:
@@ -393,24 +515,38 @@ def load_librispeech(root: str) -> list[Clip]:
                     for ext in (".flac", ".wav"):
                         p = os.path.join(dirpath, utt + ext)
                         if os.path.isfile(p):
-                            clips.append(Clip(utt, p, text.strip()))
+                            clips.append(Clip(utt, p, text.strip(), utt.split("-")[0]))
                             break
     return clips
 
 
 def load_manifest(root: str) -> list[Clip]:
     clips: list[Clip] = []
-    with open(os.path.join(root, "manifest.tsv"), "r", encoding="utf-8") as fh:
+    columns = None
+    with open(os.path.join(root, "manifest.tsv"), "r", encoding="utf-8-sig") as fh:
         for line in fh:
             line = line.rstrip("\r\n")
+            if line.startswith("#cols:"):
+                columns = [name.strip().lower() for name in line[6:].split("\t")]
+                if "path" not in columns or "text" not in columns:
+                    raise ValueError("manifest #cols: needs path and text")
+                continue
             if not line.strip() or line.startswith("#"):
                 continue
-            rel, tab, text = line.partition("\t")
+            if columns is None:
+                rel, tab, text = line.partition("\t")
+                speaker = group = ""
+            else:
+                fields = dict(zip(columns, line.split("\t")))
+                rel, text = fields.get("path", ""), fields.get("text", "")
+                speaker, group = fields.get("speaker", ""), fields.get("group", "")
+                tab = "\t"
             if not tab or not text.strip():
                 continue
             p = os.path.normpath(os.path.join(root, rel.strip()))
             if p.lower().endswith(AUDIO_EXTS) and os.path.isfile(p):
-                clips.append(Clip(rel.strip().replace("\\", "/"), p, text.strip()))
+                clips.append(Clip(rel.strip().replace("\\", "/"), p, text.strip(),
+                                  speaker.strip(), group.strip()))
     return clips
 
 
@@ -453,6 +589,41 @@ def select_clips(clips: list[Clip], limit: int) -> list[Clip]:
     return ordered
 
 
+def join_clips(clips: list[Clip], seconds: float) -> list[Clip]:
+    """Join in manifest order, within each speaker and group."""
+    if seconds <= 0:
+        return clips
+    buckets: dict[tuple[str, str], list[Clip]] = {}
+    for clip in clips:
+        buckets.setdefault((clip.speaker, clip.group), []).append(clip)
+    joined = []
+    for bucket in buckets.values():
+        pending, duration = [], 0.0
+        for clip in bucket:
+            audio, rate = decode_audio(clip.path)
+            pending.append(clip)
+            duration += len(audio) / rate
+            if duration >= seconds:
+                joined.append(_joined_clip(pending))
+                pending, duration = [], 0.0
+        if pending:
+            if joined and joined[-1].speaker == pending[0].speaker and joined[-1].group == pending[0].group:
+                previous = joined.pop()
+                joined.append(_joined_clip([Clip(previous.clip_id, previous.path,
+                                                  previous.reference, previous.speaker,
+                                                  previous.group, previous.parts)] + pending))
+            else:
+                joined.append(_joined_clip(pending))
+    return joined
+
+
+def _joined_clip(clips: list[Clip]) -> Clip:
+    paths = tuple(path for clip in clips for path in (clip.parts or (clip.path,)))
+    return Clip("+".join(c.clip_id for c in clips), paths[0],
+                " ".join(c.reference for c in clips), clips[0].speaker,
+                clips[0].group, paths)
+
+
 def decode_audio(path: str) -> tuple[np.ndarray, int]:
     """Decode wav/flac/mp3/ogg with PyAV to mono float32 at the file's own
     rate. Deliberately no resampling: the engine path resamples."""
@@ -471,6 +642,63 @@ def decode_audio(path: str) -> tuple[np.ndarray, int]:
     return audio, rate
 
 
+def resample_16k(audio: np.ndarray, rate: int) -> np.ndarray:
+    if rate == 16000:
+        return audio
+    if not len(audio):
+        return np.zeros(0, np.float32)
+    import av
+    frame = av.AudioFrame.from_ndarray(audio.reshape(1, -1), format="fltp",
+                                       layout="mono")
+    frame.sample_rate = rate
+    converter = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+    frames = converter.resample(frame) + (converter.resample(None) or [])
+    return (np.concatenate([f.to_ndarray().reshape(-1) for f in frames]).astype(np.float32)
+            if frames else np.zeros(0, np.float32))
+
+
+def change_tempo(audio: np.ndarray, speed: float) -> np.ndarray:
+    """Use FFmpeg atempo to change duration without shifting pitch."""
+    if speed == 1.0 or not len(audio):
+        return audio
+    import av
+    graph = av.filter.Graph()
+    source = graph.add("abuffer", args="time_base=1/16000:sample_rate=16000:"
+                       "sample_fmt=fltp:channel_layout=mono")
+    tempo = graph.add("atempo", args=str(speed))
+    sink = graph.add("abuffersink")
+    source.link_to(tempo)
+    tempo.link_to(sink)
+    graph.configure()
+    for start in range(0, len(audio), 4096):
+        frame = av.AudioFrame.from_ndarray(audio[start:start + 4096].reshape(1, -1),
+                                           format="fltp", layout="mono")
+        frame.sample_rate = 16000
+        graph.push(frame)
+    graph.push(None)
+    chunks = []
+    while True:
+        try:
+            chunks.append(sink.pull().to_ndarray().reshape(-1))
+        except (av.error.EOFError, BlockingIOError):
+            break
+    return np.concatenate(chunks).astype(np.float32) if chunks else np.zeros(0, np.float32)
+
+
+def prepare_audio(clip: Clip, variant: Variant) -> tuple[np.ndarray, int]:
+    if not clip.parts and variant.speed == 1 and variant.gain_db == 0 and variant.noise_rms == 0:
+        return decode_audio(clip.path)
+    parts = [resample_16k(*decode_audio(path)) for path in (clip.parts or (clip.path,))]
+    audio = np.concatenate(parts) if parts else np.zeros(0, np.float32)
+    audio = change_tempo(audio, variant.speed)
+    if variant.gain_db:
+        audio = audio * np.float32(10 ** (variant.gain_db / 20))
+    if variant.noise_rms:
+        noise = np.random.default_rng(SELECTION_SEED).standard_normal(len(audio))
+        audio = audio + noise.astype(np.float32) * np.float32(variant.noise_rms)
+    return np.clip(audio, -1, 1).astype(np.float32), 16000
+
+
 # ---------------------------------------------------------------------------
 # Variants
 # ---------------------------------------------------------------------------
@@ -483,6 +711,9 @@ class Variant:
     quantization: str = "int8"
     threads: int = DEFAULT_THREADS
     path: str = "stream"
+    speed: float = 1.0
+    gain_db: float = 0.0
+    noise_rms: float = 0.0
     overrides: dict = field(default_factory=dict)
 
 
@@ -538,6 +769,20 @@ def parse_variant(spec: str) -> Variant:
             if val not in ("stream", "batch"):
                 raise ValueError("path must be stream or batch")
             v.path = val
+        elif key in ("speed", "gain_db", "noise_rms"):
+            try:
+                number = float(val)
+            except ValueError as exc:
+                raise ValueError(f"{key} must be a number") from exc
+            if not math.isfinite(number):
+                raise ValueError(f"{key} must be finite")
+            if key == "speed" and not 0.5 <= number <= 2.0:
+                raise ValueError("speed must be from 0.5 to 2.0")
+            if key == "gain_db" and not -100 <= number <= 40:
+                raise ValueError("gain_db must be from -100 to 40")
+            if key == "noise_rms" and not 0 <= number <= 1:
+                raise ValueError("noise_rms must be from 0 to 1")
+            setattr(v, key, number)
         elif key.startswith("set."):
             v.overrides[key[4:]] = ast.literal_eval(val)
         else:
@@ -664,27 +909,77 @@ def peak_memory_mb() -> float:
 # ---------------------------------------------------------------------------
 
 def run_clip(eng: ParakeetTranscriber, v: Variant, audio: np.ndarray,
-             rate: int) -> tuple[str, float, Optional[float]]:
+             rate: int, conf_report: bool = False):
     """(text, decode seconds, finalize ms or None for batch)."""
     t0 = time.perf_counter()
     if v.path == "batch":
-        text = eng.transcribe(audio, rate).strip()
-        return text, time.perf_counter() - t0, None
+        conf = []
+        text = (eng.transcribe(audio, rate, conf_out=conf) if conf_report
+                else eng.transcribe(audio, rate)).strip()
+        result = (text, time.perf_counter() - t0, None)
+        return (*result, conf) if conf_report else result
     from stream_session import StreamingSession
     rec = StreamRecorder(audio, rate)
     sess = StreamingSession(rec, eng, auto_paragraphs=True, trim_silence=True)
     text, fin_ms = drive_stream(rec, sess)
-    return text.strip(), time.perf_counter() - t0, fin_ms
+    result = (text.strip(), time.perf_counter() - t0, fin_ms)
+    return (*result, sess.confidence) if conf_report else result
+
+
+def confidence_stats(ref: list[str], hyp: list[str], pairs: list,
+                     lang: str = "en") -> Optional[dict]:
+    words, values = [], []
+    for word, value in pairs:
+        expanded = normalise(word, lang)
+        words.extend(expanded)
+        values.extend([value] * len(expanded))
+    if lang == "en":
+        # The same whole-text step normalise() applies to the hypothesis.
+        kept = _number_and_kept(words)
+        words = [words[j] for j in kept]
+        values = [values[j] for j in kept]
+    if words != hyp or not values or any(v is None or not math.isfinite(float(v))
+                                           for v in values):
+        return None
+    n, m = len(ref), len(hyp)
+    d = np.zeros((n + 1, m + 1), dtype=np.int32)
+    d[:, 0], d[0, :] = np.arange(n + 1), np.arange(m + 1)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            d[i, j] = min(d[i - 1, j] + 1, d[i, j - 1] + 1,
+                          d[i - 1, j - 1] + (ref[i - 1] != hyp[j - 1]))
+    i, j, wrong = n, m, []
+    while i or j:
+        if i and j and d[i, j] == d[i - 1, j - 1] + (ref[i - 1] != hyp[j - 1]):
+            if ref[i - 1] != hyp[j - 1]:
+                wrong.append(float(values[j - 1]))
+            i, j = i - 1, j - 1
+        elif j and d[i, j] == d[i, j - 1] + 1:
+            wrong.append(float(values[j - 1]))
+            j -= 1
+        else:
+            i -= 1
+    return {"words": len(values), "under_080": sum(v < .8 for v in values),
+            "under_090": sum(v < .9 for v in values),
+            "wrong_count": len(wrong), "wrong_sum": sum(wrong)}
 
 
 def score_clip(clip: Clip, hyp: str, audio_s: float, decode_s: float,
-               fin_ms: Optional[float]) -> dict:
-    ref_w, hyp_w = normalise(clip.reference), normalise(hyp)
+               fin_ms: Optional[float], lang: str = "en",
+               confidences: Optional[list] = None) -> dict:
+    ref_w, hyp_w = normalise(clip.reference, lang), normalise(hyp, lang)
     s, d, i = align_counts(ref_w, hyp_w)
-    return {"id": clip.clip_id, "ref_words": len(ref_w), "errors": s + d + i,
+    row = {"id": clip.clip_id, "ref_words": len(ref_w), "errors": s + d + i,
             "sub": s, "del": d, "ins": i, "ref": clip.reference, "hyp": hyp,
             "audio_s": round(audio_s, 3), "decode_s": round(decode_s, 3),
             "finalize_ms": None if fin_ms is None else round(fin_ms, 1)}
+    if clip.group:
+        row["group"] = clip.group
+    if clip.speaker:
+        row["speaker"] = clip.speaker
+    if confidences is not None:
+        row["confidence"] = confidence_stats(ref_w, hyp_w, confidences, lang)
+    return row
 
 
 def summarise(rows: list[dict]) -> dict:
@@ -703,13 +998,14 @@ def summarise(rows: list[dict]) -> dict:
             "finalize_ms_p95": round(float(np.percentile(fins, 95)), 1) if fins else None}
 
 
-def top_disagreements(rows_a: dict, rows_b: dict, n: int = 20) -> list[dict]:
+def top_disagreements(rows_a: dict, rows_b: dict, n: int = 20,
+                      lang: str = "en") -> list[dict]:
     out = []
     for cid, ra in rows_a.items():
         rb = rows_b.get(cid)
         if rb is None:
             continue
-        wa, wb = normalise(ra["hyp"]), normalise(rb["hyp"])
+        wa, wb = normalise(ra["hyp"], lang), normalise(rb["hyp"], lang)
         s, d, i = align_counts(wa, wb)
         if s + d + i:
             out.append({"id": cid, "differences": s + d + i, "ref": ra["ref"],
@@ -748,6 +1044,8 @@ def truth_main(args) -> int:
             if not clips:
                 print(f"[bench] {name}: no clips found under {path}; skipping.")
                 continue
+        if args.join_seconds:
+            clips = join_clips(clips, args.join_seconds)
         datasets[name] = select_clips(clips, args.limit)
     if not datasets:
         print("[bench] nothing to score (no usable dataset).")
@@ -763,10 +1061,12 @@ def truth_main(args) -> int:
             for dname, clips in datasets.items():
                 rows = []
                 for clip in clips:
-                    audio, rate = decode_audio(clip.path)
-                    text, dec_s, fin_ms = run_clip(eng, v, audio, rate)
+                    audio, rate = prepare_audio(clip, v)
+                    outcome = run_clip(eng, v, audio, rate, args.conf_report)
+                    text, dec_s, fin_ms = outcome[:3]
+                    confidences = outcome[3] if args.conf_report else None
                     rows.append(score_clip(clip, text, len(audio) / max(rate, 1),
-                                           dec_s, fin_ms))
+                                           dec_s, fin_ms, args.lang, confidences))
                 per_ds[dname] = {"summary": summarise(rows), "per_clip": rows}
             eng._model = None
             del eng
@@ -774,6 +1074,8 @@ def truth_main(args) -> int:
         results[v.name] ={"config": {"version": v.version, "model_dir": v.model_dir,
                                       "quantization": v.quantization,
                                       "threads": v.threads, "path": v.path,
+                                      "speed": v.speed, "gain_db": v.gain_db,
+                                      "noise_rms": v.noise_rms,
                                       "overrides": {k: repr(x) for k, x in v.overrides.items()}},
                            "datasets": per_ds,
                            "peak_memory_mb_after_variant": round(peak_memory_mb(), 1)}
@@ -787,11 +1089,22 @@ def truth_main(args) -> int:
                 common = sorted(set(ra) & set(rb))
                 boot = paired_bootstrap([ra[c]["errors"] for c in common],
                                         [rb[c]["errors"] for c in common],
-                                        [ra[c]["ref_words"] for c in common])
-                boot["top_disagreements"] = top_disagreements(ra, rb)
+                                        [ra[c]["ref_words"] for c in common],
+                                        speakers=[ra[c].get("speaker", "") for c in common])
+                boot["unit"] = "speakers" if any(ra[c].get("speaker") for c in common) else "clips"
+                if boot["unit"] == "speakers":
+                    # Same clips, two settings: the clip-level interval says
+                    # whether the setting changed THIS data. Only the
+                    # speaker-level one says whether it carries to new voices.
+                    by_clip = paired_bootstrap([ra[c]["errors"] for c in common],
+                                               [rb[c]["errors"] for c in common],
+                                               [ra[c]["ref_words"] for c in common])
+                    boot["by_clip"] = {k: by_clip[k] for k in
+                                       ("clips", "lo", "hi", "excludes_zero", "too_few")}
+                boot["top_disagreements"] = top_disagreements(ra, rb, lang=args.lang)
                 pairs[f"{a} vs {b} | {dname}"] = boot
 
-    print_table(results, pairs)
+    print_table(results, pairs, args.conf_report)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out = os.path.join(report_dir(), f"wer-{stamp}.json")
     with open(out, "w", encoding="utf-8") as fh:
@@ -801,7 +1114,7 @@ def truth_main(args) -> int:
     return 0
 
 
-def print_table(results: dict, pairs: dict) -> None:
+def print_table(results: dict, pairs: dict, conf_report: bool = False) -> None:
     head = (f"{'variant':<14}{'dataset':<12}{'clips':>6}{'words':>7}{'WER%':>8}"
             f"{'S':>5}{'D':>5}{'I':>5}{'RTF':>8}{'fin med':>9}{'fin p95':>9}"
             f"{'peak MB':>9}")
@@ -818,12 +1131,62 @@ def print_table(results: dict, pairs: dict) -> None:
                   f"{res['peak_memory_mb_after_variant']:>9.0f}")
     print("(fin = finalize() alone in ms, stream path only; peak MB is the "
           "process peak so far, so it only ever rises)")
+    for vname, res in results.items():
+        config = res["config"]
+        stress = config.get("speed", 1) != 1 or config.get("gain_db", 0) != 0 or config.get("noise_rms", 0) != 0
+        if stress:
+            print(f"  {vname}: stress test, speed={config['speed']}, "
+                  f"gain_db={config['gain_db']}, noise_rms={config['noise_rms']}."
+                  + (" Sped-up read speech is not proof about natural fast speech."
+                     if config.get("speed", 1) != 1 else ""))
+    if any(row.get("group") for res in results.values() for ds in res["datasets"].values()
+           for row in ds["per_clip"]):
+        print("\nWER by group:")
+        print(f"  {'variant':<14}{'dataset':<12}{'group':<20}{'words':>7}{'errors':>8}{'WER%':>8}")
+        for vname, res in results.items():
+            for dname, ds in res["datasets"].items():
+                groups: dict[str, list[dict]] = {}
+                for row in ds["per_clip"]:
+                    groups.setdefault(row.get("group") or "(unlabelled)", []).append(row)
+                for group, rows in groups.items():
+                    words = sum(r["ref_words"] for r in rows)
+                    errors = sum(r["errors"] for r in rows)
+                    pct = 100 * errors / words if words else 0
+                    print(f"  {vname[:13]:<14}{dname[:11]:<12}{group[:19]:<20}"
+                          f"{words:>7}{errors:>8}{pct:>8.2f}")
+    if conf_report:
+        print("\nWord confidence:")
+        for vname, res in results.items():
+            rows = [r for ds in res["datasets"].values() for r in ds["per_clip"]]
+            available = [r["confidence"] for r in rows if r.get("confidence")]
+            if not available:
+                print(f"  {vname}: confidence unavailable")
+                continue
+            words = sum(c["words"] for c in available)
+            wrong = sum(c["wrong_count"] for c in available)
+            mean = sum(c["wrong_sum"] for c in available) / wrong if wrong else None
+            print(f"  {vname}: under 0.80 {sum(c['under_080'] for c in available) / words:.1%}, "
+                  f"under 0.90 {sum(c['under_090'] for c in available) / words:.1%}, "
+                  f"substituted or inserted mean {mean:.3f}" if mean is not None else
+                  f"  {vname}: under 0.80 {sum(c['under_080'] for c in available) / words:.1%}, "
+                  f"under 0.90 {sum(c['under_090'] for c in available) / words:.1%}, "
+                  "no substituted or inserted words")
+            if len(available) != len(rows):
+                print(f"  {vname}: confidence unavailable for {len(rows) - len(available)} clips")
     if pairs:
         print("\nPaired bootstrap, WER(first) - WER(second), points, 95% interval:")
         for key, p in pairs.items():
             verdict = "excludes zero" if p["excludes_zero"] else "includes zero (noise)"
+            if p.get("too_few"):
+                verdict = f"too few to judge (under {MIN_BOOTSTRAP_UNITS})"
             print(f"  {key}: {p['diff_pts']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] "
-                  f"over {p['clips']} clips: {verdict}")
+                  f"over {p['clips']} {p.get('unit', 'clips')}: {verdict}")
+            c = p.get("by_clip")
+            if c:
+                same = ("too few to judge" if c["too_few"] else
+                        "excludes zero" if c["excludes_zero"] else "includes zero (noise)")
+                print(f"      on these same {c['clips']} clips: "
+                      f"[{c['lo']:+.2f}, {c['hi']:+.2f}] {same}")
 
 
 # ---------------------------------------------------------------------------
@@ -902,7 +1265,14 @@ def main() -> int:
                     help="truth set (repeatable); 'corrections' is built in")
     ap.add_argument("--variant", action="append", metavar="NAME[:key=value,...]",
                     help="engine/pipeline variant (repeatable)")
+    ap.add_argument("--join-seconds", type=float, default=0,
+                    help="join clips within each speaker until at least N seconds")
+    ap.add_argument("--lang", default="en", help="language for text normalisation")
+    ap.add_argument("--conf-report", action="store_true",
+                    help="report word confidence when the engine provides it")
     args = ap.parse_args()
+    if not math.isfinite(args.join_seconds) or args.join_seconds < 0:
+        ap.error("--join-seconds must be zero or a positive number")
     if args.dataset or args.variant:
         if not args.dataset:
             args.dataset = ["corrections"]

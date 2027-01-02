@@ -253,7 +253,14 @@ class WiringTests(unittest.TestCase):
         # Two kept passes in _transcribe_paragraph_parts, and nothing else.
         # They record into the session's list (or, for a voice isolation
         # re-decode, a list that is spliced into it in place of the old one).
-        self.assertEqual(2, src.count("conf_out=conf,"))
+        # Both go through _decode_part (the one engine call that records)
+        # since the chunk context work of 2 Jan 2027.
+        self.assertEqual(1, src.count("conf_out=conf,"))
+        part = src[src.index("def _decode_part"):src.index("def _transcribe_paragraph_parts")]
+        self.assertIn("conf_out=conf,", part)
+        parts = src[src.index("def _transcribe_paragraph_parts"):src.index("VOICE_RATE = 16000")]
+        self.assertEqual(2, parts.count("self._decode_part("))
+        self.assertEqual(2, src.count("self._decode_part("))
         self.assertIn("conf = self._conf if conf_out is None else conf_out", src)
         self.assertEqual(0, src.count("conf_out=self._conf"))
         tick = src[src.index("def _tick"):src.index("def _norm_word")]

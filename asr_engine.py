@@ -580,8 +580,19 @@ class ParakeetTranscriber:
         context_words: str = "", hotwords_str: str = "", finalize_text: bool = True,
         conf_out: Optional[list] = None,
         voice_spans: Optional[list] = None,
+        context: Optional[tuple] = None,
     ) -> str:
-        """voice_spans: sample ranges of THIS audio that voice isolation
+        """context: (lead, trail) sample counts at the two ends of THIS audio
+        that are there only so the model hears what came before and after.
+        Words that start in them are left out of the text and of conf_out.
+        A piece cut from run-on speech loses words at both edges when it is
+        decoded alone ("for each" came back "Freach" until the two words
+        before it were in the audio); the streaming session passes the second
+        either side of a committed chunk. Without word timings the piece is
+        decoded alone, exactly as before. None runs the path that shipped
+        before it.
+
+        voice_spans: sample ranges of THIS audio that voice isolation
         already found to be someone else (voice_filter.VoiceTrack, judged
         while the user was still talking). They are cut inside the speech gate
         in the same single decode, so they cost nothing at stop. None or empty
@@ -613,8 +624,17 @@ class ParakeetTranscriber:
         # speech, even whisper-quiet, peaks well above this.
         if float(np.max(np.abs(audio))) < 0.001:
             return ""
+        keep = None
+        if context and not voice_spans:
+            lead, trail = (max(0, int(c)) for c in context)
+            if lead + trail and lead + trail < len(audio):
+                # Where the piece itself sits, as a share of the audio: the
+                # same after a resample.
+                keep = [lead / len(audio), (len(audio) - trail) / len(audio)]
         if sample_rate and sample_rate != _MODEL_SAMPLE_RATE:
             audio = self._resample(audio, sample_rate, _MODEL_SAMPLE_RATE)
+        if keep is not None:
+            keep = [int(round(k * len(audio))) for k in keep]
 
         acquired = self._transcribe_lock.acquire(blocking=blocking)
         if not acquired:
@@ -622,6 +642,7 @@ class ParakeetTranscriber:
         self.last_used = time.monotonic()
         try:
             self.last_voice_cut_s = 0.0
+            self.last_edges = None
             # VAD gate inside the lock so non-blocking caption ticks that bail
             # out above never pay for it.
             if self._vad_gate:
@@ -630,11 +651,17 @@ class ParakeetTranscriber:
                     if self._voice_cut_applied:
                         self.last_voice_cut_s = sum(
                             e - s for s, e in voice_spans) / _MODEL_SAMPLE_RATE
+                elif keep is not None:
+                    audio = self._vad_clip(audio, marks=keep)
                 else:
                     audio = self._vad_clip(audio)
                 if audio is None:
                     return ""  # no speech anywhere in the clip
-            text = self._recognize_long(audio, conf_out)
+            # Without context these are the calls that shipped before it.
+            if keep is not None:
+                text = self._recognize_long(audio, conf_out, keep)
+            else:
+                text = self._recognize_long(audio, conf_out)
         except Exception as e:
             print(f"[ParakeetEngine] Inference error: {e}")
             return ""
@@ -709,13 +736,23 @@ class ParakeetTranscriber:
 
     last_voice_cut_s = 0.0   # seconds of someone else cut from the last clip
     _voice_cut_applied = False
+    last_edges: Optional[dict] = None  # the last context decode's neighbours
+                                       # (see _recognize_piece); None otherwise
 
     def _vad_clip(self, audio: np.ndarray,
-                  others: Optional[list] = None) -> Optional[np.ndarray]:
+                  others: Optional[list] = None,
+                  marks: Optional[list] = None) -> Optional[np.ndarray]:
         """Return only the speech regions of 16 kHz `audio`; None when Silero
         found no speech at all; the input unchanged if VAD is unavailable.
         `others` are stretches voice isolation found to be someone else;
-        empty or None runs exactly the gate that shipped before it."""
+        empty or None runs exactly the gate that shipped before it.
+
+        `marks` is [start, end] of the piece inside audio that carries context
+        at its ends (see transcribe). The gate then judges and protects the
+        PIECE: no speech in the piece returns None as it would for the piece
+        alone, the piece's own first and last words get the edge keep, and
+        the two marks are rewritten in place to where they sit in the audio
+        returned."""
         self._voice_cut_applied = False
         if self._vad_failed:
             return audio
@@ -745,10 +782,17 @@ class ParakeetTranscriber:
         # no splice at all, natural timing preserved). The widening never
         # reaches back into a stretch voice isolation removed.
         edge = int(self._VAD_EDGE_KEEP * _MODEL_SAMPLE_RATE)
+        first, last = 0, len(chunks) - 1
+        if marks:
+            inside = [k for k, c in enumerate(chunks)
+                      if int(c["end"]) > marks[0] and int(c["start"]) < marks[1]]
+            if not inside:
+                return None  # speech only in the context: the piece has none
+            first, last = inside[0], inside[-1]
         spans: list[dict] = []
         for i, c in enumerate(chunks):
-            start = int(c["start"]) - (edge if i == 0 else 0)
-            end = int(c["end"]) + (edge if i == len(chunks) - 1 else 0)
+            start = int(c["start"]) - (edge if i in (0, first) else 0)
+            end = int(c["end"]) + (edge if i in (last, len(chunks) - 1) else 0)
             if others and i == 0:
                 start = max([start] + [e for s, e in others if e <= int(c["start"])])
             if others and i == len(chunks) - 1:
@@ -769,17 +813,122 @@ class ParakeetTranscriber:
             if parts:
                 parts.append(gap)
             parts.append(audio[c["start"]:c["end"]])
+        if marks:
+            marks[:] = [self._spliced_position(chunks, len(gap), m) for m in marks]
         return np.concatenate(parts)
+
+    @staticmethod
+    def _spliced_position(chunks: list, gap: int, at: int) -> int:
+        """Where sample `at` of the original audio sits once only `chunks`
+        are kept with `gap` samples between them. A position inside a removed
+        stretch lands on the start of the next kept one."""
+        pos = 0
+        for k, c in enumerate(chunks):
+            if k:
+                pos += gap
+            if at < c["start"]:
+                return pos
+            if at <= c["end"]:
+                return pos + (at - c["start"])
+            pos += c["end"] - c["start"]
+        return pos
 
     _CHUNK_SECONDS = 60.0     # split very long clips (encoder attention is O(n^2))
     _CHUNK_SEARCH = 15.0      # search window for the quietest split point
 
-    def _recognize(self, audio: np.ndarray, conf_out: Optional[list]) -> str:
+    # onnx-asr's own rule for turning tokens into text (asr.py
+    # DECODE_SPACE_PATTERN). _recognize_piece checks it still reproduces the
+    # library's text before trusting a trimmed result.
+    _TOKEN_SPACES = re.compile(r"\A\s|\s\B|(\s)\b")
+
+    @classmethod
+    def _tokens_text(cls, tokens) -> str:
+        return cls._TOKEN_SPACES.sub(
+            lambda m: " " if m.group(1) else "", "".join(str(t) for t in tokens))
+
+    def _recognize_piece(self, audio: np.ndarray, conf_out: Optional[list],
+                         keep: list) -> Optional[str]:
+        """Decode `audio`, which carries context around samples keep[0] to
+        keep[1], and return only the words that START inside that range (a
+        word is every token up to the next one that opens a word). None when
+        the timings cannot be trusted: the caller then decodes the piece
+        alone, as every build before this one did."""
+        if self._ts_failed:
+            return None
+        try:
+            if self._ts_model is None:
+                self._ts_model = self._model.with_timestamps()
+            res = self._ts_model.recognize(audio)
+            tokens, times = list(res.tokens or []), list(res.timestamps or [])
+            if len(times) != len(tokens) or \
+                    self._tokens_text(tokens) != str(res.text or ""):
+                return None
+            lo, hi = keep[0] / _MODEL_SAMPLE_RATE, keep[1] / _MODEL_SAMPLE_RATE
+            kept, take = [], False
+            words: list = []  # [text, start time, token indices] of every word heard
+            for k, tok in enumerate(tokens):
+                if k == 0 or str(tok)[:1] == " ":
+                    take = lo <= times[k] < hi
+                    words.append(["", times[k], []])
+                words[-1][0] += str(tok)
+                words[-1][2].append(k)
+                if take:
+                    kept.append(k)
+            logprobs = res.logprobs
+            scored = bool(logprobs) and len(logprobs) == len(tokens)
+            if scored:
+                import phrase_learning
+
+            def conf_of(idx: list) -> list:
+                """The confidence entries for one word, as conf_out holds them."""
+                if not scored:
+                    return []
+                return phrase_learning.words_from_tokens(
+                    [tokens[k] for k in idx], [logprobs[k] for k in idx])
+            # What this pass heard either side of the piece. The pass for the
+            # next piece times a word at the cut up to a quarter of a second
+            # differently, so the word was written twice ("already used used
+            # because") or by neither; the session settles each join from
+            # these (stream_session.join_plan). A word that starts in the last
+            # 0.2 s of the audio may be cut short and is left out.
+            # Fillers are left out: _post_process takes them out of every
+            # text, and a join lined up against "um very" put "very" in twice.
+            end = len(audio) / _MODEL_SAMPLE_RATE - 0.2
+            spoken = [w for w in words if not self._FILLER_WORD.match(w[0])]
+            before = [w for w in spoken if w[1] < lo]
+            after = [w for w in spoken if hi <= w[1] < end]
+            inside = [w[1] for w in words if lo <= w[1] < hi]
+            self.last_edges = {
+                "lead": [w[0].strip() for w in before],
+                "lead_conf": [conf_of(w[2]) for w in before],
+                "trail": [w[0].strip() for w in after],
+                "trail_at": [w[1] - hi for w in after],
+                "trail_conf": [conf_of(w[2]) for w in after],
+                "first": inside[0] - lo if inside else float("inf"),
+            }
+            if conf_out is not None and scored:
+                conf_out.extend(phrase_learning.words_from_tokens(
+                    [tokens[k] for k in kept], [logprobs[k] for k in kept]))
+            return self._tokens_text([tokens[k] for k in kept])
+        except Exception as e:
+            print(f"[ParakeetEngine] Word timings unavailable ({e}): text only.")
+            self.last_edges = None
+            self._ts_failed = True
+            self._ts_model = None
+            return None
+
+    def _recognize(self, audio: np.ndarray, conf_out: Optional[list],
+                   keep: Optional[list] = None) -> str:
         """One model pass. With `conf_out` it goes through the timestamped
         adapter, which is the SAME decode plus one log-softmax per emitted
         token (microseconds on a whole dictation) — so asking for confidence
         never costs stop latency. Any failure there latches `_ts_failed` and
         falls back to the plain call for the rest of the session."""
+        if keep is not None:
+            text = self._recognize_piece(audio, conf_out, keep)
+            if text is not None:
+                return text
+            audio = audio[keep[0]:keep[1]]
         if conf_out is None or self._ts_failed:
             return str(self._model.recognize(audio) or "")
         try:
@@ -797,11 +946,19 @@ class ParakeetTranscriber:
             return str(self._model.recognize(audio) or "")
 
     def _recognize_long(self, audio: np.ndarray,
-                        conf_out: Optional[list] = None) -> str:
+                        conf_out: Optional[list] = None,
+                        keep: Optional[list] = None) -> str:
         rate = _MODEL_SAMPLE_RATE
         max_len = int(self._CHUNK_SECONDS * rate)
         if len(audio) <= max_len:
+            if keep is not None:
+                return self._recognize(audio, conf_out, keep)
             return self._recognize(audio, conf_out)
+        if keep is not None:
+            # Too long for one pass: the piece alone, split as before.
+            audio = audio[keep[0]:keep[1]]
+            if len(audio) <= max_len:
+                return self._recognize(audio, conf_out)
 
         parts = []
         pos = 0
@@ -834,6 +991,15 @@ class ParakeetTranscriber:
         r"^(?:[\s,.!?\-]|(?:m+-?h+m+|h+m+|m+m+|u+h+(?:-?h+u+h*)?|u+m+|mhm+)\b)+$",
         re.IGNORECASE,
     )
+
+    # One word that _post_process strips as a pure filler (its own pattern).
+    _FILLER_WORD = re.compile(r"^\W*(?:um+|uh+|mhm+)\W*$", re.IGNORECASE)
+
+    def clean_words(self, text: str, hotwords_str: str = "") -> str:
+        """The clean-up every decode gets, for words the streaming session
+        puts back at a join (stream_session.join_head): a filler the engine
+        removes must not come back that way."""
+        return self._post_process(text, hotwords_str)
 
     def _post_process(self, text: str, hotwords_str: str = "") -> str:
         text = (text or "").strip()
