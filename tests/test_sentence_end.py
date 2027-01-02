@@ -253,5 +253,79 @@ class EngineWiringTests(unittest.TestCase):
         self.assertIn('end_punctuation: str = "smart"', src)
 
 
+class ResettleTests(unittest.TestCase):
+    """The stop is judged again once the words are written the way they are
+    typed (2027-01-02: "localhost:3104." went to a Google search)."""
+
+    @staticmethod
+    def _typed(engine_text, mode="smart"):
+        from spoken_commands import apply_spoken_commands
+        t = apply_spoken_commands(se.apply(engine_text, mode))
+        return se.resettle(t, t, mode)
+
+    def test_an_address_or_value_on_its_own_has_no_stop(self):
+        cases = {
+            "localhost three one zero four.": "localhost:3104",
+            "local host three one zero four.": "localhost:3104",
+            "Local host 3104.": "localhost:3104",
+            "localhost port 3104.": "localhost:3104",
+            "localhost 3104.": "localhost:3104",
+            "07700 900 123.": "07700 900 123",
+            "21st of October 2026.": "21st of October 2026",
+        }
+        for spoken, want in cases.items():
+            self.assertEqual(self._typed(spoken), want, spoken)
+
+    def test_spoken_addresses_have_no_stop(self):
+        for spoken in ("ryan at ftc dash ss dot com.",
+                       "bright link dot io slash pricing.",
+                       "127.0.0.1."):
+            self.assertFalse(self._typed(spoken).endswith("."), spoken)
+
+    def test_a_sentence_keeps_its_stop(self):
+        for s in ("I'm running by localhost 3104.",
+                  "Do that and run it to my localhost 8080.",
+                  "The meeting is on the 21st of October.",
+                  "We sold 25 of them.",
+                  "I have pushed the change to main.",
+                  "It opens on localhost 3104. Have a look at it."):
+            self.assertTrue(self._typed(s).endswith("."), s)
+
+    def test_question_abbreviation_and_ellipsis_are_untouched(self):
+        for s in ("localhost:3104?", "7 p.m.", "Well..."):
+            self.assertEqual(se.resettle(s, s), s)
+
+    def test_a_stop_is_never_added(self):
+        s = "this is a finished sentence"
+        self.assertEqual(se.resettle(s, s), s)
+
+    def test_always_is_left_as_chosen(self):
+        self.assertEqual(self._typed("localhost 3104.", "always"),
+                         "localhost:3104.")
+
+    def test_snippets(self):
+        # The engine's stop after an expanded address goes; a stop that is
+        # part of the saved snippet stays.
+        self.assertEqual(
+            se.resettle("jane@example.com.", "my work email."),
+            "jane@example.com")
+        self.assertEqual(se.resettle("07700 900 123.", "my phone number."),
+                         "07700 900 123")
+        for before in ("thanks snippet", "my standard reply.",
+                       "my standard thanks."):
+            self.assertEqual(se.resettle("Many thanks.", before),
+                             "Many thanks.")
+
+    def test_app_judges_the_final_text(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+            src = f.read()
+        lib = src.index("transcribed_text = self._apply_user_libraries(")
+        again = src.index(
+            "transcribed_text = self._resettle_ending(transcribed_text, _spoken)")
+        self.assertLess(lib, again)
+        self.assertLess(again, src.index("# ── Injection — isolated"))
+
+
 if __name__ == "__main__":
     unittest.main()

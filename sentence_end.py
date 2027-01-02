@@ -19,6 +19,8 @@ reads as finished:
     fragments: "yes", "one moment", "about half"),
   * the last token is not an address, URL or filename, where a trailing period
     reads as part of the address and gets copied with it,
+  * it is not a value on its own (a phone number, a date), which is headed for
+    a box that wants only the value,
   * it does not end on an opening bracket or quote.
 
 The decision covers the stop the speech engine wrote ITSELF, not just whether to
@@ -68,6 +70,13 @@ some any another other such more most less least very rather
 # path, or a bare number ending in a decimal point.
 _ADDRESSY = re.compile(
     r"(?:^|\S)@\S|^\w+://|^www\.|\.[A-Za-z]{2,6}$|[\\/]", re.IGNORECASE)
+
+# The words a date is written with. A dictation of only these and figures
+# ("21st of October 2026", "07700 900 123") is a value, not a sentence.
+_DATE_WORDS = frozenset("""
+of the january february march april may june july august september october
+november december monday tuesday wednesday thursday friday saturday sunday
+""".split())
 
 # A final "." that belongs to the WORD, not the sentence. Removing it leaves a
 # broken abbreviation ("7 p.m", "the U.S"), so it is never treated as a stop.
@@ -134,6 +143,14 @@ def ends_on_hanging_word(text: str) -> bool:
     return bool(words) and is_hanging_word(words[-1])
 
 
+def _is_lone_value(words: list) -> bool:
+    """True for figures (and date words) with nothing said about them."""
+    figures = [any(c.isdigit() for c in w) for w in words]
+    return any(figures) and all(
+        f or w.strip(",").lower() in _DATE_WORDS
+        for f, w in zip(figures, words))
+
+
 def looks_finished(text: str) -> bool:
     """True when the utterance reads as a complete sentence — see module docs.
 
@@ -147,6 +164,8 @@ def looks_finished(text: str) -> bool:
         return True                     # "he said 'no'" — a closed quote ends it
     words = t.split()
     if len(words) < 3:
+        return False
+    if _is_lone_value(words):
         return False
     last = words[-1]
     if _ADDRESSY.search(last):
@@ -192,6 +211,30 @@ def apply(text: str, mode: str = DEFAULT_MODE) -> str:
     if already_terminated(t):
         return t                        # "?", "!", "…" or an abbreviation dot
     return t + "." if looks_finished(t) else t
+
+
+def resettle(text: str, before: str, mode: str = DEFAULT_MODE) -> str:
+    """Judge the engine's full stop again, on the text about to be typed.
+
+    The engines settle it on the words as spoken: "Local host 3104." is three
+    words and kept its stop, and only then became "localhost:3104.", which a browser searches for instead of opening
+    (2027-01-02). The same goes for "my work email" becoming an address.
+
+    Only ever removes a stop, only under "smart", and only when *before* (the
+    text ahead of the user's own vocabulary and snippets) ended in one. Once
+    those have changed the text the stop may be the user's own, so only an
+    address or a value loses it: "Many thanks." saved with its stop stays."""
+    if mode not in MODES:
+        mode = DEFAULT_MODE
+    if mode != "smart" or not ends_with_full_stop(before) \
+            or not ends_with_full_stop(text):
+        return text
+    bare = strip_full_stop(text)
+    words = bare.split()
+    if text != before \
+            and not _ADDRESSY.search(words[-1]) and not _is_lone_value(words):
+        return text
+    return text if looks_finished(bare) else bare
 
 
 def match_ending(candidate: str, reference: str) -> str:

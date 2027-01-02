@@ -3171,7 +3171,11 @@ class WhisperFlowApp:
             except Exception as e:
                 print(f"[App] Paragraph layout skipped: {e}")
 
+        _spoken = transcribed_text
         transcribed_text = self._apply_user_libraries(transcribed_text, _conf)
+        # The words are final now, so judge the full stop on them: the engine
+        # judged "localhost three one zero four", not "localhost:3104".
+        transcribed_text = self._resettle_ending(transcribed_text, _spoken)
 
         # ── Injection — isolated so a failure never prevents the popup ──────────
         # Whole block in try/finally: even if focus/release/inject/feedback throw,
@@ -3528,6 +3532,7 @@ class WhisperFlowApp:
                     # upgrade must not undo "/settings" back into "slash settings".
                     if getattr(self.config, "spoken_punctuation", True):
                         accurate = apply_spoken_commands(accurate)
+                    accurate = self._resettle_ending(accurate, accurate)
                     # ...and the same email layout, or accepting it would put
                     # the greeting and sign-off back on one line.
                     if _email:
@@ -3794,6 +3799,13 @@ class WhisperFlowApp:
                       f" ({'super_admin' if self._user_context._is_bl else 'user'})")
         except Exception as exc:
             print(f"[UserContext] seed failed (non-fatal): {exc}")
+
+    def _resettle_ending(self, text: str, before: str) -> str:
+        """sentence_end.resettle under the user's Sentence Endings setting."""
+        if not text or not getattr(self.config, "auto_punctuate", True):
+            return text
+        return sentence_end.resettle(
+            text, before, getattr(self.config, "end_punctuation", "smart"))
 
     def _apply_user_libraries(self, text: str, conf=None) -> str:
         """Vocabulary corrections then snippet expansion. Never raises: a bad
