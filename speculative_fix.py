@@ -137,6 +137,30 @@ def _ends_clause(tok: str) -> bool:
     return (tok or "").rstrip("\"')")[-1:] in ".,!?;:"
 
 
+# Function words that are also given names. Opening a sentence, "Will Smit
+# said" may be a man called Will or the verb.
+_ALSO_FIRST_NAMES = frozenset({"will", "may"})
+
+
+def is_opener_only(tok: str) -> bool:
+    """A function word that cannot be somebody's first name ("Then", "So",
+    "The"): where it opens a sentence its capital says nothing about the name
+    after it."""
+    w = (tok or "").strip(_PUNCT)
+    low = w.lower()
+    if not w[:1].isupper() or low in _ALSO_FIRST_NAMES:
+        return False
+    try:
+        import text_expansion
+        # Function words only (articles, pronouns, conjunctions, auxiliaries:
+        # a closed class). The wider everyday list holds words people are
+        # called ("Long", "Bell", "Day"), and in doubt it is a name: the fix
+        # stays tied and nothing is taught (review 6, 2 Jan 2027).
+        return low in text_expansion._FUNCTION_WORDS
+    except Exception:
+        return False
+
+
 def is_name_word(tok: str) -> bool:
     """A word that reads as part of somebody's name: a capital, and not an
     everyday word that merely opens a sentence ("Then", "Also"). When in
@@ -260,7 +284,9 @@ def apply_swaps(text: str, swaps, recorded=None) -> tuple:
     A name fix (`sw.name`) is matched on the misspelt name alone, so the same
     name said again later in the dictation is put right too, but only where
     the engine wrote it with a capital and `recorded` (its own word scores)
-    says it was unsure of it. With no scores no name fix is applied."""
+    says it was unsure of it. With no scores no name fix is applied. A fix
+    made beside a capitalised word (a first name) is applied only beside that
+    word: the same surname elsewhere may be somebody else."""
     if not text or not swaps:
         return text, 0
     lines = text.split("\n")
@@ -300,6 +326,23 @@ def apply_swaps(text: str, swaps, recorded=None) -> tuple:
                     if (ok and i + n < len(toks) and bare[i + n] != sw.right
                             and not _ends_clause(toks[i + n - 1])):
                         ok = not toks[i + n].lstrip(_PUNCT)[:1].isupper()
+                    # A fix made beside a capitalised word ("Sam Oltman") is
+                    # about that person: it is applied only beside that word.
+                    # "My colleague Oltman" later on is somebody the AI left
+                    # alone, and a surname said by itself is left to the
+                    # offer (review 4, 2 Jan 2027). A name put right with no
+                    # capital beside it ("called Parthy") still goes
+                    # everywhere it was said, and so does one whose only
+                    # capital neighbour is a plain sentence opener ("Then
+                    # Parthy said"), which is nobody's first name.
+                    if (ok and sw.left_raw[:1].isupper()
+                            and not (sw.left_opens
+                                     and is_opener_only(sw.left_raw))):
+                        ok = (i > 0 and bare[i - 1] == sw.left
+                              and not _ends_clause(toks[i - 1]))
+                    if ok and sw.right_raw[:1].isupper():
+                        ok = (i + n < len(toks) and bare[i + n] == sw.right
+                              and not _ends_clause(toks[i + n - 1]))
                 else:
                     left_ok = ((sw.left is None and i == 0)
                                or (i > 0 and bare[i - 1] == sw.left))

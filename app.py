@@ -2691,6 +2691,10 @@ class WhisperFlowApp:
             self.recorder.start()
             mic_open = True
             self._mic_open_ts = time.monotonic()
+            # Whose dictation this is, read while they are the one speaking
+            # (an attribute read): a name learned from it later goes to
+            # nobody else (_learn_accepted_names).
+            self._rec_owner = self._account_email()
             self._press_mark("capture")
             # Instant press = warm stream was live + pre-roll seeded: nothing
             # lost. Any other start had a window where speech was dropped —
@@ -3467,7 +3471,7 @@ class WhisperFlowApp:
             self.popup.show_cursor_icon(
                 transcribed_text,
                 on_insert=lambda t=transcribed_text, h=hwnd, c=_rec_child: self._insert_text(t, h, c),
-                on_replace=lambda new_text, t=transcribed_text, h=hwnd, uc=_undo_n, dc=_live_dc, c=_rec_child, rc=list(_conf): self._replace_text(new_text, h, t, undo_count=uc, del_chars=dc, child=c, heard_conf=rc),
+                on_replace=lambda new_text, t=transcribed_text, h=hwnd, uc=_undo_n, dc=_live_dc, c=_rec_child, rc=list(_conf), who=getattr(self, "_rec_owner", None): self._replace_text(new_text, h, t, undo_count=uc, del_chars=dc, child=c, heard_conf=rc, heard_owner=who),
                 on_insert_result=lambda new_text, h=hwnd, c=_rec_child: self._insert_refined(new_text, h, c),
                 inserted=result,
                 hwnd=hwnd,
@@ -4611,18 +4615,27 @@ class WhisperFlowApp:
         except Exception as e:
             print(f"[App] Refine stat failed (non-fatal): {e}")
 
-    def _learn_accepted_names(self, original: str, accepted: str, conf=None) -> None:
+    def _learn_accepted_names(self, original: str, accepted: str, conf=None,
+                              owner=None) -> None:
         """A name the accepted text put right is only got wrong once
         (name_learning.py): it goes into the person's Custom Vocabulary
         through the same module History's Fix words teaches with, and a toast
         says so with an Undo. Never raises: the replacement already happened,
-        and a failure here costs the lesson only."""
+        and a failure here costs the lesson only.
+
+        `owner` is the account that dictated it. An offer accepted after the
+        account changed teaches nothing: one person's names never land in
+        another's vocabulary (review 4, 2 Jan 2027)."""
         if not getattr(self.config, "learn_accepted_names", True):
             return
         try:
             import name_learning
             import word_fixes
             email = self._account_email()
+            if owner is not None and owner != email:
+                print("[App] Accepted fix was dictated under another account: "
+                      "no name learned")
+                return
             own = [e.get("term") for e in self._user_entries("vocabulary")
                    if isinstance(e, dict)]
             lessons = name_learning.accepted_name_lessons(
@@ -4658,7 +4671,7 @@ class WhisperFlowApp:
 
     def _replace_text(self, new_text: str, hwnd: int, original_text: str = "",
                       undo_count: int = 1, del_chars: int = 0, child: int = 0,
-                      heard_conf=None) -> None:
+                      heard_conf=None, heard_owner=None) -> None:
         import keyboard as kb
 
         self._restore_target_focus(hwnd, child)
@@ -4687,7 +4700,8 @@ class WhisperFlowApp:
                 app_name=_app.get("app_name", ""),
                 app_exe=_app.get("app_exe", ""),
             )
-            self._learn_accepted_names(original_text, new_text, heard_conf)
+            self._learn_accepted_names(original_text, new_text, heard_conf,
+                                       owner=heard_owner)
 
     def _popup_hwnds(self) -> tuple:
         """Every window handle the popup owns (tkinter's child AND the real

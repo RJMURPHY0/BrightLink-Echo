@@ -175,14 +175,63 @@ class NameFixApplyTests(unittest.TestCase):
         self.assertIn("Will Nadela in accounts", out)
 
     def test_punctuation_between_two_words_means_two_names(self):
+        # A bare name put right is still put right after a comma that follows
+        # somebody else's first name: the comma says they are two people.
+        text = "Ask Priya, Parthy said it was fine."
+        conf = [("ask", 0.97), ("priya", 0.97), ("parthy", 0.6), ("said", 0.97),
+                ("it", 0.97), ("was", 0.97), ("fine", 0.97)]
+        out, n = sf.apply_swaps(text, [self._name_swap()], conf)
+        self.assertEqual((out, n), ("Ask Priya, Karpathy said it was fine.", 1))
+
+    def test_a_fix_made_beside_a_first_name_stays_with_that_person(self):
+        # Codex review 4, 2 Jan 2027: the AI put "Sam Oltman" right and left
+        # "my colleague Oltman" alone; the live check renamed both.
+        text = ("Sam Oltman spoke about OpenAI. My colleague Oltman sent "
+                "the invoice.")
+        conf = [(w.strip(".,").lower(), 0.97) for w in text.split()]
+        conf = [(w, 0.6 if w == "oltman" else c) for w, c in conf]
+        (sw,) = sf.derive_swaps("Sam Oltman spoke about OpenAI.",
+                                "Sam Altman spoke about OpenAI.")
+        sw.name = True
+        out, n = sf.apply_swaps(text, [sw], conf)
+        self.assertEqual(n, 1)
+        self.assertEqual(out, "Sam Altman spoke about OpenAI. My colleague "
+                              "Oltman sent the invoice.")
+
+    def test_a_plain_sentence_opener_is_nobodys_first_name(self):
+        # Codex review 5, 2 Jan 2027: "The"/"Then" before the name must not
+        # stop the same name being put right later in the dictation.
+        for opener in ("The", "Then", "So"):
+            text = f"{opener} Parthy spoke today. I met Parthy after."
+            conf = [(w.strip(".,").lower(), 0.97) for w in text.split()]
+            conf = [(w, 0.6 if w == "parthy" else c) for w, c in conf]
+            (sw,) = sf.derive_swaps(f"{opener} Parthy spoke today.",
+                                    f"{opener} Karpathy spoke today.")
+            sw.name = True
+            out, n = sf.apply_swaps(text, [sw], conf)
+            self.assertEqual(
+                (out, n),
+                (f"{opener} Karpathy spoke today. I met Karpathy after.", 2))
+
+    def test_an_opener_that_is_also_a_first_name_still_ties_the_fix(self):
+        text = "Will Smit said so. My colleague Smit sent the invoice."
+        conf = [(w.strip(".,").lower(), 0.97) for w in text.split()]
+        conf = [(w, 0.6 if w == "smit" else c) for w, c in conf]
+        (sw,) = sf.derive_swaps("Will Smit said so.", "Will Smith said so.")
+        sw.name = True
+        out, n = sf.apply_swaps(text, [sw], conf)
+        self.assertEqual(
+            (out, n),
+            ("Will Smith said so. My colleague Smit sent the invoice.", 1))
+
+    def test_a_surname_said_alone_later_is_left_to_the_offer(self):
         text = "Ask Priya, Nadela said it was fine."
         conf = [("ask", 0.97), ("priya", 0.97), ("nadela", 0.6), ("said", 0.97),
                 ("it", 0.97), ("was", 0.97), ("fine", 0.97)]
         (sw,) = sf.derive_swaps("check what Satya Nadela said, and",
                                 "check what Satya Nadella said, and")
         sw.name = True
-        out, n = sf.apply_swaps(text, [sw], conf)
-        self.assertEqual((out, n), ("Ask Priya, Nadella said it was fine.", 1))
+        self.assertEqual(sf.apply_swaps(text, [sw], conf), (text, 0))
 
     def test_the_release_pays_next_to_nothing_for_it(self):
         import time
@@ -377,13 +426,69 @@ class LearningTests(unittest.TestCase):
         later = "Please ask Priya Smit about the invoice"
         self.assertEqual(text_expansion.apply_vocabulary(later, vocab), later)
 
-    def test_a_sentence_opening_first_name_teaches_the_name_but_no_rule(self):
+    def test_a_sentence_opening_first_name_teaches_nothing(self):
+        # Codex review 4, 2 Jan 2027: it used to teach the bare surname
+        # "Smith", and the vocabulary's sounds-alike pass then renamed a
+        # colleague called Priya Smyth. "Will" here may be his first name or
+        # the verb, so the surname cannot be tied to one person: the offer is
+        # simply made again next time.
         before = "It was late. Will Smit said the invoice was wrong"
         after = "It was late. Will Smith said the invoice was wrong"
         conf = [(w.strip(".").lower(), 0.6) for w in before.split()]
         self.assertEqual(
+            name_learning.accepted_name_lessons(before, after, conf), [])
+
+    def test_a_name_after_a_plain_opener_is_taught_as_a_name_by_itself(self):
+        before = "It was late. Then Parthy said the invoice was wrong"
+        after = "It was late. Then Karpathy said the invoice was wrong"
+        conf = [(w.strip(".").lower(), 0.97) for w in before.split()]
+        conf[4] = ("parthy", 0.6)
+        self.assertEqual(
             name_learning.accepted_name_lessons(before, after, conf),
-            [{"heard": None, "term": "Smith"}])
+            [{"heard": "parthy", "term": "Karpathy"}])
+
+    def test_an_everyday_word_people_are_called_is_not_a_plain_opener(self):
+        # Codex review 6, 2 Jan 2027: "Long Parthy" taught a bare "parthy"
+        # rule that then renamed "Priya Parthy".
+        before = "It was late. Long Parthy said the invoice was wrong"
+        after = "It was late. Long Karpathy said the invoice was wrong"
+        conf = [(w.strip(".").lower(), 0.97) for w in before.split()]
+        conf[4] = ("parthy", 0.6)
+        self.assertEqual(
+            name_learning.accepted_name_lessons(before, after, conf), [])
+        for w in ("Long", "Bell", "Day", "Will", "May"):
+            self.assertFalse(sf.is_opener_only(w), w)
+        for w in ("The", "Then", "So", "And", "But"):
+            self.assertTrue(sf.is_opener_only(w), w)
+
+    def test_the_owner_is_whoever_was_signed_in_when_the_key_went_down(self):
+        # Reviews 5 and 6: read at the press, not when the offer appears.
+        import inspect
+        import app as app_mod
+        src = inspect.getsource(app_mod.WhisperFlowApp)
+        self.assertIn("self._rec_owner = self._account_email()", src)
+        self.assertIn('who=getattr(self, "_rec_owner", None)', src)
+
+    def test_a_fix_accepted_under_another_account_teaches_nothing(self):
+        # Codex review 4: A dictates, signs out, B signs in and presses
+        # Replace on the offer that survived. A's name must not land in B's
+        # vocabulary.
+        import app as app_mod
+        from types import SimpleNamespace
+        from unittest import mock
+
+        fake = SimpleNamespace(
+            config=SimpleNamespace(learn_accepted_names=True),
+            _account_email=lambda: "b@example.com",
+            _user_entries=lambda kind: [],
+            app_window=None)
+        with mock.patch("word_fixes.apply_learned") as learned:
+            app_mod.WhisperFlowApp._learn_accepted_names(
+                fake, INJECTED, PROPOSED, CONF, owner="a@example.com")
+            learned.assert_not_called()
+            app_mod.WhisperFlowApp._learn_accepted_names(
+                fake, INJECTED, PROPOSED, CONF, owner="b@example.com")
+            learned.assert_called_once()
 
     def test_names_are_never_joined_across_a_sentence_end(self):
         # Codex review 2: "parthy microsoft" -> "Karpathy Microsoft".

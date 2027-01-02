@@ -40,8 +40,10 @@ own terms ("Priya Nadela" is in their vocabulary) teaches nothing at all
 word ("Will Smit": "will" is an everyday word and still his first name);
 punctuation between two words means they are not one name ("Parthy.
 Microsoft released"); and where the word before opens the sentence, so its
-capital proves nothing ("Will Smit said" as the first words), the name is
-learned but no rule is.
+capital proves nothing ("Will Smit said" as the first words), nothing is
+learned: a bare surname in the vocabulary would rename everyone who shares
+it through the sounds-alike pass, so the offer is made again next time
+(review 4, 2 Jan 2027).
 """
 
 
@@ -78,14 +80,19 @@ def accepted_name_lessons(original: str, accepted: str, recorded=None,
         # The rest of the name as it was said beside it, so the lesson is
         # about this person and nobody who shares a surname. left_raw and
         # right_raw are "" across punctuation.
-        unclear = False
         left, right = sw.left_raw, sw.right_raw
         if left[:1].isupper():
             if not sw.left_opens or sf.is_name_word(left):
                 heard_words.insert(0, left)
                 term_words.insert(0, left)
-            else:
-                unclear = True      # "Will Smit said": first name, or "will"?
+            elif not sf.is_opener_only(left):
+                # "Will Smit said" opening a sentence: first name, or "will"?
+                # The surname cannot be tied to one person, and a bare
+                # "Smith" in the vocabulary renames every Smyth through the
+                # sounds-alike pass (review 4, 2 Jan 2027): teach nothing.
+                continue
+            # else "Then Smit said": a plain opener is no part of the name,
+            # so this is a name said by itself and is taught as one.
         if right[:1].isupper():
             heard_words.append(right)
             term_words.append(right)
@@ -94,8 +101,7 @@ def accepted_name_lessons(original: str, accepted: str, recorded=None,
         if not term or not heard or term.lower() in seen:
             continue
         seen.add(term.lower())
-        keep = (not unclear
-                and all(w in unsure and not word_fixes._everyday(w) for w in changed)
+        keep = (all(w in unsure and not word_fixes._everyday(w) for w in changed)
                 and validate_sounds_like(heard, term)[0])
         out.append({"heard": heard if keep else None, "term": term})
     return out
