@@ -118,7 +118,7 @@ from auth import AuthManager
 from voice_training import VoiceTrainer
 from app_window import AppWindow
 
-APP_VERSION = "1.8.73"
+APP_VERSION = "1.8.74"
 
 
 class _RECT(ctypes.Structure):
@@ -531,6 +531,9 @@ class WhisperFlowApp:
         # "now" so a just-launched app never restarts under the user's feet.
         self._last_dictation_ts = time.time()
         self._auto_update_versions: set = set()
+        # The version the waiting "Echo updated" card counts from, "" for none.
+        self._update_card_from = ""
+        self._update_card_lock = threading.Lock()
         self._restart_gate = update_gate.RestartGate()
         # Throttle user-facing update notifications to max once per calendar day
         # during working hours (08–21), so repeated 6-hour checks don't spam the
@@ -1400,7 +1403,7 @@ class WhisperFlowApp:
         """Download + install *version* in the background, restarting only once
         the app has been idle for a while. One attempt per version per process —
         the periodic check loop must not stack duplicate workers."""
-        from updater import current_exe_path, run_auto_update
+        from updater import current_exe_path, run_auto_update, running_version
 
         exe_path = current_exe_path()
         if not exe_path:
@@ -1415,8 +1418,8 @@ class WhisperFlowApp:
                 crash_watch.get().mark_exit("update")
             try:
                 self.db.log_update_event(
-                    stage, from_version=APP_VERSION, to_version=version,
-                    ok=ok, detail=detail)
+                    stage, from_version=APP_VERSION,
+                    to_version=running_version(version), ok=ok, detail=detail)
             except Exception:
                 pass
 
@@ -1462,9 +1465,20 @@ class WhisperFlowApp:
                 self.app_window._root,
                 f"{brand.PRODUCT_NAME} is updating and will reopen by itself."))
 
+    # Someone who touched the keyboard or mouse this recently is at the desk.
+    _UPDATE_CARD_PRESENT_S = 60.0
+
     def _announce_update_if_any(self) -> None:
-        """First run after an update: a confetti celebration popup, or
-        'Old name is now New name' when the product was renamed in between."""
+        """First run after an update: the "Echo updated" card, or 'Old name is
+        now New name' when the product was renamed in between.
+
+        An automatic update installs only once the person has been away for ten
+        minutes, so a card shown at launch closed itself in front of an empty
+        chair (Ryan, 2027-01-02). It is shown at once only to someone who is
+        there (Update Now); otherwise it waits for the next time they use Echo,
+        over whatever app they are in. The last-run version is recorded when
+        the card is shown, so updates that stack up unseen, or a restart before
+        the card, still give one card: the version last seen to the newest."""
         from updater import (read_last_run_name, read_last_run_version,
                              update_announcement, write_last_run_name,
                              write_last_run_version)
@@ -1472,30 +1486,53 @@ class WhisperFlowApp:
         try:
             prev = read_last_run_version()
             prev_name = read_last_run_name()
-            write_last_run_version(APP_VERSION)
             write_last_run_name(brand.PRODUCT_NAME)
             notice = update_announcement(
                 prev, prev_name, APP_VERSION, brand.PRODUCT_NAME
             )
-            if notice:
-                print(f"[App] Updated {prev} → {APP_VERSION}: {notice['title']}")
+            if not notice:
+                write_last_run_version(APP_VERSION)
+                return
+            print(f"[App] Updated {prev} to {APP_VERSION}: {notice['title']}")
+            present = (update_gate.input_idle_seconds()
+                       < self._UPDATE_CARD_PRESENT_S)
+            renamed = notice["title"] != brand.PRODUCT_NAME
 
-                def _announce():
-                    # Primary: the polished confetti + version popup.
-                    # Fallback: a tray notification if the window isn't up yet.
-                    self.app_window.show_update_celebration(
-                        prev or "", APP_VERSION, brand.PRODUCT_NAME
+            def _announce():
+                if present:
+                    self._show_update_card()
+                # A new name in the tray needs explaining at once.
+                if not self.tray.notify(notice["toast"], notice["title"]):
+                    self.app_window.show_toast(
+                        notice["toast"], notice["toast_ms"]
                     )
-                    # Also send a tray notification as a backup — users who
-                    # miss the popup (looking away) still see it in the corner.
-                    if not self.tray.notify(notice["toast"], notice["title"]):
-                        self.app_window.show_toast(
-                            notice["toast"], notice["toast_ms"]
-                        )
 
+            self._update_card_from = prev
+            self.app_window.on_shown = self._show_update_card
+            if present or renamed:
                 self.app_window._ui_after(1500, _announce)
+            self.app_window.prepare_update_card(
+                prev, APP_VERSION, brand.PRODUCT_NAME)
         except Exception as e:
             print(f"[App] Update announce failed (non-fatal): {e}")
+
+    def _show_update_card(self, anchor: tuple = (0, 0)) -> None:
+        """Show the waiting "Echo updated" card, once, on the screen holding
+        `anchor`. Cheap when none waits, so every use of Echo calls it. Any
+        thread; never raises into the press."""
+        try:
+            with self._update_card_lock:
+                prev, self._update_card_from = self._update_card_from, ""
+            if not prev:
+                return
+            # Recorded first: a card that fails to draw never comes back at
+            # every press and every launch.
+            from updater import write_last_run_version
+            write_last_run_version(APP_VERSION)
+            self.app_window.show_update_celebration(
+                prev, APP_VERSION, brand.PRODUCT_NAME, anchor)
+        except Exception as e:
+            print(f"[App] Update card not shown (non-fatal): {e}")
 
     def _announce_config_reset_if_any(self) -> None:
         """Config.load() fell back to defaults because config.json was corrupt:
@@ -2800,6 +2837,9 @@ class WhisperFlowApp:
                     _warm.note_press()
             else:
                 self._live_inject_active = False
+            # Last, once the mic and the stream are running.
+            self._show_update_card((getattr(self, "_rec_anchor_x", 0),
+                                    getattr(self, "_rec_anchor_y", 0)))
         except Exception as e:
             print(f"[App] Failed to start recording: {e}")
             # The pill went up as "Starting…"; never leave it implying the
@@ -4361,6 +4401,7 @@ class WhisperFlowApp:
 
             MOUSEEVENTF_LEFTDOWN = 0x0002
             MOUSEEVENTF_LEFTUP = 0x0004
+            self.app_window.close_update_card_at(x, y)
             # Save current cursor so we can restore it — prevents visible cursor
             # jump from wherever the user moved their mouse during transcription.
             saved_pt = ctypes.wintypes.POINT()
@@ -4944,6 +4985,7 @@ class WhisperFlowApp:
                 cursor_y=cy,
                 direct_panel=True,
             )
+            self._show_update_card((cx, cy))
 
         except Exception as e:
             print(f"[App] Refine selection error: {e}")

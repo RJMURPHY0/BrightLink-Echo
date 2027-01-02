@@ -99,6 +99,7 @@ class RunProgressTests(unittest.TestCase):
         self.data = _fake_exe()
         self.seen = []
         for p in (mock.patch.object(updater, "_app_data_dir", lambda: self.dir),
+                  mock.patch.object(updater, "get_latest_release", lambda: None),
                   mock.patch.object(updater, "_cached_release", {
                       "version": "v9.9.9", "download_url": "https://x/FTC-Whisper.exe",
                       "size": len(self.data), "sha256": _sha(self.data)})):

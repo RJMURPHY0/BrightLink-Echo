@@ -364,6 +364,14 @@ def _fail(on_status, on_event, stage: str, version: str, event: str,
     _emit(on_event, event, False, str(detail)[:300])
 
 
+def running_version(fallback: str) -> str:
+    """The tag of the version the run is installing: it changes when a newer
+    release replaces the one a caller asked for."""
+    with _PROGRESS_LOCK:
+        v = _progress["version"]
+    return f"v{v}" if v else fallback
+
+
 def update_progress() -> dict:
     """What the update in flight is doing, for display. "fraction" is None
     when the size is unknown, "seconds_left" is None until enough of the
@@ -1064,6 +1072,35 @@ def _sweep_stale_downloads(keep: str = "") -> None:
             pass
 
 
+class _NewerRelease(Exception):
+    """A newer release came out while this one waited to be installed."""
+
+    def __init__(self, info: dict):
+        super().__init__(info["version"])
+        self.version, self.url = info["version"], info["download_url"]
+
+
+def _wait_to_install(version: str, is_idle: Callable[[], bool],
+                     poll_interval: float, idle_samples: int) -> None:
+    """Block until *version* may be installed: the person is away, or pressed
+    Update Now. Then ask GitHub once more, because the wait can last hours: on
+    2 Jan 2027 a laptop restarted into 1.8.71, 1.8.72 and 1.8.73 in turn, each
+    of the first two already out of date. Raises _NewerRelease when a newer one
+    is out. A failed check installs the verified copy already here."""
+    while True:
+        consecutive = 0
+        while consecutive < idle_samples and not _apply_now.is_set():
+            _apply_now.wait(poll_interval)
+            consecutive = consecutive + 1 if is_idle() else 0
+        info = get_latest_release()
+        if (info and is_newer(info["version"], version)
+                and not is_known_bad(info["version"])):
+            raise _NewerRelease(info)
+        # The check can take seconds: never restart someone who came back.
+        if _apply_now.is_set() or is_idle():
+            return
+
+
 def run_auto_update(
     version: str,
     url: str,
@@ -1113,22 +1150,32 @@ def run_auto_update(
         _run_active = True
     _clear_failure()
     try:
-        route = update_route(version, layout, root=_app_data_dir())
-        if route == "none":
-            _fail(on_status, on_event, "release", version, "download_fail",
-                  "release has no installer")
-            return False
-        if route == "installer":
-            ok = _run_installer_update(version, is_idle, on_status, poll_interval,
-                                       idle_samples, on_event, activate_fn,
-                                       stage_fn, signer)
-            if not ok and (layout or install_layout.running_layout()) == "onefile":
-                n = install_layout.record_migration_failure(version, root=_app_data_dir())
-                install_layout.log(f"Migration to {version} failed ({n}/{_MIGRATION_ATTEMPTS}).", _app_data_dir())
-            return ok
-        return _run_auto_update_once(version, url, current_exe, is_idle,
-                                     on_status, apply_fn, poll_interval,
-                                     idle_samples, on_event, signer)
+        while True:
+            # Named before the first event, so telemetry reports the version
+            # really being installed after a switch to a newer one.
+            _set_progress("download", version)
+            try:
+                route = update_route(version, layout, root=_app_data_dir())
+                if route == "none":
+                    _fail(on_status, on_event, "release", version, "download_fail",
+                          "release has no installer")
+                    return False
+                if route == "installer":
+                    ok = _run_installer_update(version, is_idle, on_status, poll_interval,
+                                               idle_samples, on_event, activate_fn,
+                                               stage_fn, signer)
+                    if not ok and (layout or install_layout.running_layout()) == "onefile":
+                        n = install_layout.record_migration_failure(version, root=_app_data_dir())
+                        install_layout.log(f"Migration to {version} failed ({n}/{_MIGRATION_ATTEMPTS}).", _app_data_dir())
+                    return ok
+                return _run_auto_update_once(version, url, current_exe, is_idle,
+                                             on_status, apply_fn, poll_interval,
+                                             idle_samples, on_event, signer)
+            except _NewerRelease as newer:
+                install_layout.log(
+                    f"Skipping {version.lstrip('vV')}: {newer.version.lstrip('vV')} "
+                    "is out, installing that instead.", _app_data_dir())
+                version, url = newer.version, newer.url
     finally:
         # A real install exits the process before this; reaching it means the
         # run is over, so the bar must not stay up.
@@ -1266,10 +1313,7 @@ def _run_installer_update(version, is_idle, on_status, poll_interval, idle_sampl
 
     _set_progress("ready")
     on_status("Update ready, installing when idle…")
-    consecutive = 0
-    while consecutive < idle_samples and not _apply_now.is_set():
-        _apply_now.wait(poll_interval)
-        consecutive = consecutive + 1 if is_idle() else 0
+    _wait_to_install(v, is_idle, poll_interval, idle_samples)
 
     # Staged files can be quarantined or deleted while we waited.
     try:
@@ -1363,10 +1407,14 @@ def _run_auto_update_once(version, url, current_exe, is_idle, on_status,
     _emit(on_event, "download_ok", True, f"{os.path.getsize(dest)} bytes")
     _set_progress("ready")
     on_status("Update downloaded, installing when idle…")
-    consecutive = 0
-    while consecutive < idle_samples and not _apply_now.is_set():
-        _apply_now.wait(poll_interval)
-        consecutive = consecutive + 1 if is_idle() else 0
+    try:
+        _wait_to_install(version, is_idle, poll_interval, idle_samples)
+    except _NewerRelease:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise
 
     # The file installed must be the file verified: check it again right
     # before handing it over (the swap script checks the hash a third time).

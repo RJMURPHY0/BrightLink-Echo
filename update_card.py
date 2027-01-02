@@ -78,12 +78,15 @@ def _mix(a: str, b: str, t: float) -> tuple[int, int, int]:
 
 def render_card(prev_version: str, new_version: str, product_name: str,
                 hover: bool = False, key_colour: str | None = None):
-    """The whole card as one RGBA image at 1x.
+    """The whole card as one RGBA image at 1x (see fit_card)."""
+    return fit_card(draw_card(prev_version, new_version, product_name, hover),
+                    key_colour=key_colour)
 
-    `key_colour`: the window's see-through colour. Pixels outside the card are
-    painted that colour with a hard edge (no blending), so no dark fringe shows
-    round the corners on a light desktop.
-    """
+
+def draw_card(prev_version: str, new_version: str, product_name: str,
+              hover: bool = False):
+    """The card drawn at _SS times its size. Slow (about a second of PIL work
+    for both states), so it is done ahead of time; fit_card then sizes it."""
     from PIL import Image, ImageDraw, ImageChops
 
     rows = card_rows(prev_version, new_version)
@@ -184,8 +187,21 @@ def render_card(prev_version: str, new_version: str, product_name: str,
                                            outline=BORDER, width=S)
     img.alpha_composite(edge)
     img.putalpha(shape)
-    img = img.resize((w, h), Image.LANCZOS)
+    return img
 
+
+def fit_card(card, scale: float = 1.0, key_colour: str | None = None):
+    """A draw_card image at the size it is shown: `scale` is the monitor's own
+    display scale (1.5 on a 150% laptop).
+
+    `key_colour`: the window's see-through colour. Pixels outside the card are
+    painted that colour with a hard edge (no blending), so no dark fringe shows
+    round the corners on a light desktop.
+    """
+    from PIL import Image
+
+    w, h = (max(1, round(n * scale / _SS)) for n in card.size)
+    img = card.resize((w, h), Image.LANCZOS)
     if key_colour:
         # Hard edge against the see-through colour: blend the soft rim onto the
         # border colour instead, so the corners stay smooth with no dark fringe.

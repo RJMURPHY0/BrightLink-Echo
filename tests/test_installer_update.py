@@ -220,6 +220,7 @@ class InstallerRunTests(unittest.TestCase):
         self.events, self.order, self.activated = [], [], []
         for p in (mock.patch.object(updater, "_app_data_dir", lambda: self.dir),
                   mock.patch.object(updater, "_cached_release", info),
+                  mock.patch.object(updater, "get_latest_release", lambda: None),
                   mock.patch.object(updater, "download_update", self._download)):
             p.start()
             self.addCleanup(p.stop)
@@ -259,11 +260,73 @@ class InstallerRunTests(unittest.TestCase):
             stage_fn=stage or self._stage, signer=_VALID,
             activate_fn=lambda v, root: self.activated.append((v, root)), **kw)
 
+    def _publish(self, *versions):
+        """GitHub's latest release, one answer per check; the last repeats."""
+        answers = list(versions)
+
+        def latest():
+            v = answers.pop(0) if len(answers) > 1 else answers[0]
+            info = dict(updater._cached_release, version=v)
+            updater._cached_release = info
+            return info
+        p = mock.patch.object(updater, "get_latest_release", latest)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_stacked_updates_install_only_the_newest(self):
+        # 2 Jan 2027: 1.8.71 was staged at 14:54 and installed at 16:40, with
+        # 1.8.72 out since 16:02. Then the same again with 1.8.73.
+        self._publish("v1.8.2")
+        self.assertFalse(self._run())
+        self.assertEqual([("1.8.2", self.dir)], self.activated)
+        self.assertEqual(1, len([e for e in self.events if e[0] == "swap_started"]))
+
+    def test_releases_that_keep_coming_still_end_on_the_newest(self):
+        self._publish("v1.8.1", "v1.8.2", "v1.8.2")
+        self._run()
+        self.assertEqual([("1.8.2", self.dir)], self.activated)
+
+    def test_update_now_also_takes_the_newest(self):
+        self._publish("v1.8.2")
+        self._run(idle=lambda: False, apply_now=True)
+        self.assertEqual([("1.8.2", self.dir)], self.activated)
+
+    def test_events_name_the_version_really_installed(self):
+        self._publish("v1.8.2")
+        seen = []
+        self.events = mock.Mock(append=lambda e: seen.append(
+            (e[0], updater.running_version("v1.8.0"))))
+        self._run()
+        self.assertEqual(("download_start", "v1.8.0"), seen[0])
+        self.assertEqual(("swap_started", "v1.8.2"), seen[-1])
+
+    def test_a_newer_release_that_failed_here_is_not_taken(self):
+        self._publish("v1.8.2")
+        with mock.patch.object(updater, "is_known_bad", lambda v, root="": v == "v1.8.2"):
+            self._run()
+        self.assertEqual([("1.8.0", self.dir)], self.activated)
+
+    def test_offline_at_install_time_installs_the_copy_already_here(self):
+        self._run()     # get_latest_release answers None
+        self.assertEqual([("1.8.0", self.dir)], self.activated)
+
+    def test_someone_who_comes_back_during_the_check_is_not_restarted(self):
+        # Away for two polls, back during the check, then away again.
+        answers = iter([True, True, False, False, True, True, True])
+        polls = []
+
+        def idle():
+            polls.append(next(answers))
+            return polls[-1]
+        self._run(idle=idle)
+        self.assertEqual(7, len(polls))
+        self.assertEqual(1, len(self.activated))
+
     def test_stage_then_idle_then_hand_over(self):
         self.assertFalse(self._run())
         self.assertEqual([("1.8.0", self.dir)], self.activated)
         kinds = [o[0] for o in self.order]
-        self.assertEqual(["download", "stage", "idle", "idle"], kinds)
+        self.assertEqual(["download", "stage", "idle", "idle", "idle"], kinds)
         self.assertEqual(["download_start", "download_ok", "stage_ok", "swap_started"],
                          [e[0] for e in self.events])
 
