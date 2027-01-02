@@ -275,22 +275,6 @@ def real_window_rect(hwnd: int) -> Optional[tuple]:
         return None
 
 
-def show_without_focus(win: tk.Toplevel) -> None:
-    """Map a withdrawn borderless window without making it the active one, and
-    keep clicks on it from taking the keyboard either."""
-    GWL_EXSTYLE, WS_EX_NOACTIVATE = -20, 0x08000000
-    u32 = ctypes.windll.user32
-    hwnd = win.winfo_id()
-    for h in {hwnd, u32.GetAncestor(hwnd, 2) or hwnd}:
-        style = u32.GetWindowLongW(h, GWL_EXSTYLE)
-        u32.SetWindowLongW(h, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
-    before = u32.GetForegroundWindow()
-    win.deiconify()
-    win.update_idletasks()
-    if before and u32.GetForegroundWindow() != before:
-        u32.SetForegroundWindow(before)
-
-
 # ── Popup palette (light grey floating pill) ──────────────────────────────────
 # The main app window stays dark; the small floating popups use a softer look.
 CP = {

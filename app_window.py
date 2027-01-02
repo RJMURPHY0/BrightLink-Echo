@@ -2655,10 +2655,6 @@ class AppWindow:
         except Exception:
             self._root.lift()
             self._root.focus_force()
-        on_shown = getattr(self, "on_shown", None)
-        if on_shown:
-            on_shown((self._root.winfo_rootx() + self._root.winfo_width() // 2,
-                      self._root.winfo_rooty() + self._root.winfo_height() // 2))
 
     def update_status(self, state: str) -> None:
         """Called on the hotkey thread at every press, before capture starts.
@@ -12098,17 +12094,48 @@ class AppWindow:
 
     # ── Post-update celebration popup ───────────────────────────────────────
 
+    # Input this recent means the person brought the window forward themselves.
+    _OPENED_BY_HAND_S = 2.0
+
+    def when_opened_by_hand(self, callback) -> None:
+        """Call *callback* once, the next time the person opens, returns to or
+        clicks in this window. Never for a window that came up by itself (an
+        update restarting Echo, Windows starting it). Tk thread only."""
+        import update_gate
+        waiting = [callback]
+
+        def _on_event(ev):
+            if not waiting or (
+                    ev.type == tk.EventType.FocusIn
+                    and update_gate.input_idle_seconds() > self._OPENED_BY_HAND_S):
+                return
+            waiting.pop()()
+
+        # Left bound, doing nothing once used: tkinter's unbind takes every
+        # other handler of the event with it before Python 3.11.4.
+        for seq in ("<FocusIn>", "<Button-1>"):
+            self._root.bind(seq, _on_event, add="+")
+
+    def _window_in_front(self) -> bool:
+        """True while Echo's own window is on screen and is the active one."""
+        try:
+            return (bool(self._root.winfo_viewable())
+                    and ctypes.windll.user32.GetForegroundWindow() == self._top_hwnd())
+        except (tk.TclError, OSError):
+            return False
+
     def show_update_celebration(self, prev_version: str, new_version: str,
                                 product_name: str,
-                                anchor: tuple = (0, 0)) -> None:
-        """Centre-screen 'Echo updated to vX' card with a confetti burst.
+                                on_open: Callable[[], None] = lambda: None) -> None:
+        """'Echo updated to vX' card with a confetti burst, in the middle of
+        Echo's own window and never over another app.
 
         Same design as BrightLink's "You're on Growth" pop-up (update_card.py
         draws it); the confetti plays inside the card. Called from
-        app._show_update_card, over whatever app is in front: `anchor` is a
-        point on the monitor being worked on. Dismissed by "Got it", any click,
-        or by itself after a while (held while the pointer is over the card).
-        Never blocks the user and never takes the keyboard.
+        app._announce_update_if_any. Dismissed by
+        "Got it", any click, or by itself after a while (held while the
+        pointer is over the card). Never blocks the user. `on_open` runs when
+        the card really opens, which can be later than this call.
         """
         if not self._root:
             return
@@ -12117,81 +12144,47 @@ class AppWindow:
         import update_card
 
         def _render():
+            # Drawing both card images takes about a second of PIL work, so it
+            # runs here and the window opens once they are ready, without
+            # freezing the app meanwhile.
             try:
-                from popup import overlay_monitor
-                drawn = getattr(self, "_update_card_drawn", None) or {
-                    hover: update_card.draw_card(
-                        prev_version, new_version, product_name, hover)
-                    for hover in (False, True)}
-                self._update_card_drawn = None
-                mon = overlay_monitor(*anchor)
-                scale = mon._ratio()[1] if mon is not None else 1.0
-                pil = {hover: update_card.fit_card(img, scale, _UPDATE_CARD_KEY)
-                       for hover, img in drawn.items()}
+                pil = {
+                    hover: update_card.render_card(
+                        prev_version, new_version, product_name,
+                        hover=hover, key_colour=_UPDATE_CARD_KEY)
+                    for hover in (False, True)
+                }
             except Exception as e:
                 print(f"[App] Update card render failed (non-fatal): {e}")
                 return
             self._ui_after(0, self._open_update_card,
-                           prev_version, new_version, pil, mon, scale)
+                           prev_version, new_version, pil, on_open)
 
         threading.Thread(target=_render, daemon=True,
                          name="update-card").start()
 
-    def prepare_update_card(self, prev_version: str, new_version: str,
-                            product_name: str) -> None:
-        """Draw the card now, so the key press that shows it later only has to
-        size it. Call from a worker thread: about a second of PIL work."""
-        import update_card
-        self._update_card_drawn = {
-            hover: update_card.draw_card(prev_version, new_version,
-                                         product_name, hover)
-            for hover in (False, True)}
-
-    def close_update_card_at(self, x: int, y: int) -> None:
-        """Take the card away if it covers a point the app is about to click
-        (putting focus back in a text box). Callable from any thread."""
-        card = getattr(self, "_update_card_open", None)
-        if card is None:
-            return
-        left, top, right, bottom = card["rect"]
-        if left <= x < right and top <= y < bottom:
-            done = threading.Event()
-
-            def _close():
-                card["close"]()
-                done.set()
-
-            self._ui_after(0, _close)
-            done.wait(0.3)
-
     def _open_update_card(self, prev_version: str, new_version: str,
-                          pil: dict, mon=None, scale: float = 1.0) -> None:
+                          pil: dict,
+                          on_open: Callable[[], None] = lambda: None) -> None:
         import update_card
         from PIL import ImageTk
-        from popup import _NoContext, _RealPixels
 
         if not self._root:
             return
+        if not self._window_in_front():
+            # Closed or left while the card was being drawn: keep it for the
+            # next time, never over the app they went to.
+            self.when_opened_by_hand(lambda: self._open_update_card(
+                prev_version, new_version, pil, on_open))
+            return
+        on_open()
         root = self._root
-        # The card opens on the screen being worked on, which can have another
-        # display scale than the dashboard's: like the pill, it is a real-pixel
-        # window drawn at that screen's scale. Pending layout is flushed in the
-        # app's own context first (see popup._make_window).
-        root.update_idletasks()
-        ctx = _RealPixels() if mon is not None else _NoContext()
-        with ctx:
-            self._build_update_card(
-                root, update_card, ImageTk, prev_version, new_version, pil,
-                mon, scale)
-
-    def _build_update_card(self, root, update_card, ImageTk, prev_version: str,
-                           new_version: str, pil: dict, mon, scale: float) -> None:
         pop = tk.Toplevel(root)
-        pop.withdraw()
         pop.title(f"{brand.PRODUCT_NAME} Update")   # never drawn: no title bar
+        # Not always-on-top: it goes behind other apps with Echo's window, and
+        # _raise brings it back with it (Windows gives a Tk borderless window
+        # no owner, so transient() would do nothing).
         pop.overrideredirect(True)
-        pop.attributes("-topmost", True)
-        pop.attributes("-toolwindow", True)
         # The key colour is visible only at the four rounded corners.
         _SEE_THROUGH = _UPDATE_CARD_KEY
         pop.configure(bg=_SEE_THROUGH)
@@ -12199,8 +12192,6 @@ class AppWindow:
         pop.attributes("-alpha", 0.0)
 
         _DISMISS_MS = 9000
-        _MAX_HOLD_MS = 30000
-        opened = time.monotonic()
         _FRAME_MS = 16
 
         n_rows = len(update_card.card_rows(prev_version, new_version))
@@ -12215,14 +12206,8 @@ class AppWindow:
         canvas.pack(fill="both", expand=True)
         card_id = canvas.create_image(0, 0, image=imgs[False], anchor="nw")
         pop._card_imgs = imgs  # keep the images alive with the window
-        bx0, by0, bx1, by1 = (n * scale for n in update_card.button_box(n_rows))
-        # The confetti runs at 1x and is drawn at the card's scale.
-        conf = update_card.Confetti((update_card.CARD_W,
-                                     update_card.card_height(n_rows)))
-
-        def _shape(p):
-            return [n * scale for n in update_card.Confetti.shape(p)]
-
+        bx0, by0, bx1, by1 = update_card.button_box(n_rows)
+        conf = update_card.Confetti((cw, ch))
         piece_ids: dict[int, int] = {}
         state = {"closing": False, "hover": False, "over_card": False}
 
@@ -12234,9 +12219,9 @@ class AppWindow:
                 pid = piece_ids.get(p["id"])
                 if pid is None:
                     make = canvas.create_oval if p["round"] else canvas.create_polygon
-                    pid = make(*_shape(p), fill=p["colour"], outline="")
+                    pid = make(*update_card.Confetti.shape(p), fill=p["colour"], outline="")
                     piece_ids[p["id"]] = pid
-                canvas.coords(pid, *_shape(p))
+                canvas.coords(pid, *update_card.Confetti.shape(p))
                 alpha = update_card.Confetti.opacity(p)
                 if alpha < 1:
                     from PIL import ImageColor
@@ -12281,10 +12266,8 @@ class AppWindow:
 
         def _auto_dismiss():
             # Held while the pointer rests on the card, so it never vanishes
-            # while someone is reading it. Not for ever: it can open under a
-            # pointer nobody is holding.
-            if (state["over_card"]
-                    and time.monotonic() - opened < _MAX_HOLD_MS / 1000):
+            # while someone is reading it.
+            if state["over_card"]:
                 try:
                     pop.after(1500, _auto_dismiss)
                 except tk.TclError:
@@ -12312,38 +12295,26 @@ class AppWindow:
         canvas.bind("<Button-1>", _dismiss)
         pop.bind("<Escape>", _dismiss)
 
-        left, top, right, bottom = (
-            mon.work if mon is not None
-            else (0, 0, root.winfo_screenwidth(), root.winfo_screenheight()))
-        px = left + (right - left - cw) // 2
-        py = top + (bottom - top - ch) // 2
-        pop.geometry(f"{cw}x{ch}+{px}+{py}")
+        def _raise(_ev):
+            if not state["closing"]:
+                pop.lift()
+
+        def _centre(ev=None):
+            if state["closing"] or (ev is not None and ev.widget is not root):
+                return      # a widget inside the window, not the window
+            x = root.winfo_rootx() + (root.winfo_width() - cw) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - ch) // 2
+            pop.geometry(f"{cw}x{ch}+{x}+{y}")
+
+        def _on_root_unmap(ev):
+            if ev.widget is root:       # minimised, or closed to the tray
+                _dismiss()
+
+        root.bind("<FocusIn>", _raise, add="+")
+        root.bind("<Configure>", _centre, add="+")
+        root.bind("<Unmap>", _on_root_unmap, add="+")
+        _centre()
         pop.update_idletasks()
-        # Someone is usually dictating into another app when this opens: it must
-        # never become the active window, or their words land nowhere.
-        from popup import show_without_focus
-        show_without_focus(pop)
-        corners = [(px, py), (px + cw, py + ch)]
-        if mon is not None:
-            corners = [mon.scaled_point(*c) for c in corners]
-
-        def _close_now():
-            _dismiss()
-            try:
-                pop.withdraw()
-            except tk.TclError:
-                pass
-            _gone()
-
-        def _gone(ev=None):
-            # Tracked until it has really left the screen: a card still fading
-            # out takes clicks like any other window.
-            if (ev is None or ev.widget is pop) and self._update_card_open is card:
-                self._update_card_open = None
-
-        card = {"rect": (*corners[0], *corners[1]), "close": _close_now}
-        self._update_card_open = card
-        pop.bind("<Destroy>", _gone, add="+")
         try:
             from popup import _apply_popup_corners
             _apply_popup_corners(pop.winfo_id())

@@ -615,8 +615,7 @@ class UpdateAnnouncementTests(unittest.TestCase):
     def test_app_sends_one_notice_and_records_the_name(self):
         import app
 
-        src = (inspect.getsource(app.WhisperFlowApp._announce_update_if_any)
-               + inspect.getsource(app.WhisperFlowApp._show_update_card))
+        src = inspect.getsource(app.WhisperFlowApp._announce_update_if_any)
         self.assertEqual(1, src.count("self.tray.notify("))
         self.assertIn("write_last_run_name(brand.PRODUCT_NAME)", src)
         self.assertIn("update_announcement(", src)

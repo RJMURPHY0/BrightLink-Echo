@@ -280,6 +280,7 @@ class Celebration(unittest.TestCase):
         import app_window
         holder = app_window.AppWindow.__new__(app_window.AppWindow)
         holder._root = root
+        holder._window_in_front = lambda: True
         holder.show_update_celebration("1.0.0", "1.0.1", "BrightLink Echo")
         # The card is drawn on a background thread that hands back through
         # root.after. tkinter accepts that cross-thread call only while
