@@ -257,6 +257,7 @@ class Config:
     vocabulary: dict = field(default_factory=dict)
     snippets: dict = field(default_factory=dict)
     vocab_fuzzy: bool = True  # Phonetic safety net: auto-correct close mishearings of a vocabulary term ("vercell" -> "Vercel") the user hasn't listed. Kill switch only; the exact sounds_like path is unaffected when off
+    learn_accepted_names: bool = True  # When you accept a corrected name in the pop-up ("Parthy" -> "Karpathy"), save it to Custom Vocabulary so the same slip is put right locally from then on (name_learning.py). Names only, with an Undo on the toast. Kill switch only; entries already learned stay
     learned_phrases: bool = True  # Learn the phrases you actually repeat and boost them back: a phrase said enough times, always heard confidently, is remembered and used to rescue the next low-confidence span that sounds like it. Local to this machine and this account; kill switch only — turning it off stops both the learning and the correcting, the stored list is kept
     work_roles: dict = field(default_factory=dict)  # Learning > Your Work, per account (vocab_store.account_key -> job_vocab.PACKS ids ticked). Missing = never chose (a BrightLink team account gets job_vocab.BRIGHTLINK_TEAM_DEFAULT). Per account like vocabulary, and not in Cloud Sync's preferences, so one account's work never reaches another's prompts
     work_description: dict = field(default_factory=dict)  # Same keys: "What do you do?" in the user's own words; given to the AI accuracy check only, never a decoder prompt

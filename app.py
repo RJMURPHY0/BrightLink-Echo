@@ -2939,14 +2939,17 @@ class WhisperFlowApp:
                 _conf = session.confidence
                 # Fixes the AI check found while the user talked: word swaps
                 # applied with no wait (speculative_fix.py). Never under Live
-                # Typing (no fixer then): those words are already typed.
+                # Typing (no fixer then): those words are already typed. The
+                # engine's word scores go with it: a misspelt name is put
+                # right only where the engine itself was unsure of it.
                 if spec is not None:
                     try:
-                        _sf, _n, _hit, _tot = spec.apply_fixes(transcribed_text)
+                        _sf, _n, _hit, _tot = spec.apply_fixes(transcribed_text, _conf)
                         if _n:
                             transcribed_text = _sf
                         print(f"[SpecFix] hit {_hit}/{_tot} sentences, {_n} fix(es) applied, "
-                              f"{spec.stats['fix_calls']} check(s), "
+                              f"{spec.stats['fix_calls']} check(s) "
+                              f"({spec.stats['tail_calls']} on the sentence being spoken), "
                               f"{spec.stats['plan_calls']} paragraph plan(s)")
                     except Exception as e:
                         print(f"[SpecFix] apply failed, engine text kept: {e}")
@@ -3464,7 +3467,7 @@ class WhisperFlowApp:
             self.popup.show_cursor_icon(
                 transcribed_text,
                 on_insert=lambda t=transcribed_text, h=hwnd, c=_rec_child: self._insert_text(t, h, c),
-                on_replace=lambda new_text, t=transcribed_text, h=hwnd, uc=_undo_n, dc=_live_dc, c=_rec_child: self._replace_text(new_text, h, t, undo_count=uc, del_chars=dc, child=c),
+                on_replace=lambda new_text, t=transcribed_text, h=hwnd, uc=_undo_n, dc=_live_dc, c=_rec_child, rc=list(_conf): self._replace_text(new_text, h, t, undo_count=uc, del_chars=dc, child=c, heard_conf=rc),
                 on_insert_result=lambda new_text, h=hwnd, c=_rec_child: self._insert_refined(new_text, h, c),
                 inserted=result,
                 hwnd=hwnd,
@@ -4608,8 +4611,54 @@ class WhisperFlowApp:
         except Exception as e:
             print(f"[App] Refine stat failed (non-fatal): {e}")
 
+    def _learn_accepted_names(self, original: str, accepted: str, conf=None) -> None:
+        """A name the accepted text put right is only got wrong once
+        (name_learning.py): it goes into the person's Custom Vocabulary
+        through the same module History's Fix words teaches with, and a toast
+        says so with an Undo. Never raises: the replacement already happened,
+        and a failure here costs the lesson only."""
+        if not getattr(self.config, "learn_accepted_names", True):
+            return
+        try:
+            import name_learning
+            import word_fixes
+            email = self._account_email()
+            own = [e.get("term") for e in self._user_entries("vocabulary")
+                   if isinstance(e, dict)]
+            lessons = name_learning.accepted_name_lessons(
+                original, accepted, conf, own)
+            if not lessons:
+                return
+            undo = word_fixes.apply_learned(self.config, lessons, email)
+            if not undo:
+                return          # every name was already known
+            print(f"[App] Learned {len(undo)} name(s) from an accepted fix")
+            win = getattr(self, "app_window", None)
+            if win is None:
+                return
+
+            def _refresh():
+                try:
+                    win._sync_library("vocabulary")
+                    win.refresh_libraries()
+                except Exception as exc:
+                    print(f"[App] Vocabulary refresh after learning failed: {exc}")
+
+            def _undo():
+                try:
+                    word_fixes.undo_learned(self.config, undo, email)
+                except Exception as exc:
+                    print(f"[App] Undoing a learned name failed: {exc}")
+                _refresh()
+
+            _refresh()
+            win.show_action_toast(word_fixes.summary(lessons), "Undo", _undo)
+        except Exception as e:
+            print(f"[App] Learning a name from an accepted fix failed (non-fatal): {e}")
+
     def _replace_text(self, new_text: str, hwnd: int, original_text: str = "",
-                      undo_count: int = 1, del_chars: int = 0, child: int = 0) -> None:
+                      undo_count: int = 1, del_chars: int = 0, child: int = 0,
+                      heard_conf=None) -> None:
         import keyboard as kb
 
         self._restore_target_focus(hwnd, child)
@@ -4638,6 +4687,7 @@ class WhisperFlowApp:
                 app_name=_app.get("app_name", ""),
                 app_exe=_app.get("app_exe", ""),
             )
+            self._learn_accepted_names(original_text, new_text, heard_conf)
 
     def _popup_hwnds(self) -> tuple:
         """Every window handle the popup owns (tkinter's child AND the real
